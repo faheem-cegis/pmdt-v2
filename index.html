@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!--
+  PMDT ADMIN PAGE  -  version 0.3, 50-question tool
+  ------------------------------------------------------------------
+  What an admin can do here:
+    1. Sign in (accounts are created/deleted in the Supabase dashboard)
+    2. Create a survey instance by picking the PM functions, and share the link
+    3. See who has responded
+    4. Stop the instance (no more submissions). Once stopped:
+         - download all responses as a CSV (one row per participant)
+         - download a question codebook CSV
+         - open / download the aggregated preliminary report (PDF)
+
+  SECURITY NOTES
+  1. Content-Security-Policy: restricts which scripts/styles can run.
+  2. All text from the database is escaped (PMDT.esc / escHtml) before it
+     is put on the page, preventing Cross-Site Scripting (XSS).
+  3. Supabase Row-Level Security: each admin only sees their own
+     instances and their responses (see supabase_setup.sql).
+  4. The anon key in this file is public by design; RLS protects the data.
+  5. All traffic to Supabase is over HTTPS.
+  ------------------------------------------------------------------
+-->
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'self';
+           script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com;
+           style-src 'self' 'unsafe-inline';
+           connect-src https://*.supabase.co;
+           img-src 'self' data:;
+           font-src 'self';">
+<title>Admin - PMDT</title>
+<!-- Supabase JS client (sign-in + database) -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<!-- html2pdf: saves the aggregated report as a PDF -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<!-- Shared question list + scoring + report builder (same file the survey uses) -->
+<script src="pmdt-core.js"></script>
+<link rel="stylesheet" href="pmdt-report.css">
+
+<style>
+  :root {
+    --blue:#016796; --green:#3c9052; --red:#9e2f17; --yellow:#d3a518;
+    --bg:#f4f6f8; --white:#fff; --text:#1a1a1a; --mid:#555;
+    --font: -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+  }
+  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+  /* height:100vh + overflow:hidden was trapping content at high zoom levels.
+     min-height lets the page grow taller when zoomed in, so nothing gets clipped. */
+  body{font-family:var(--font);background:#fff;color:var(--text);min-height:100vh;overflow-x:hidden;display:flex;flex-direction:column;}
+  /* AUTH SCREENS */
+  /* Two-column layout: info panel on the left, login card on the right */
+  .auth-wrap{flex:1;overflow-y:auto;display:flex;align-items:stretch;justify-content:center;padding:0;gap:0}
+  .auth-left{
+    flex:1;max-width:50%;padding:clamp(20px,5vw,48px) clamp(18px,5vw,52px);
+    background:var(--blue);
+    color:#fff;
+    display:flex;flex-direction:column;justify-content:center;
+  }
+  .auth-left h2{font-size:1.1rem;font-weight:700;margin-bottom:20px;color:#fff;letter-spacing:-0.01em;}
+  .auth-left p{font-size:0.88rem;line-height:1.75;color:rgba(255,255,255,0.88);margin-bottom:14px;}
+  .auth-left a{color:#fff;font-weight:700;text-decoration:underline;}
+  .auth-left a:hover{opacity:0.8;}
+  .auth-right{flex:1;max-width:50%;display:flex;align-items:center;justify-content:center;padding:clamp(20px,4vw,40px) clamp(14px,3vw,20px);background:#fff;}
+  /* max-width uses min() so card never exceeds 420px but also never overflows narrow screens */
+  .auth-card{background:var(--white);padding:clamp(18px,4vw,36px) clamp(16px,4vw,40px);width:100%;max-width:min(420px,90%);}
+  /* Stack vertically on small screens */
+  @media(max-width:780px){
+    .auth-wrap{flex-direction:column;}
+    .auth-left{max-width:100%;padding:32px 28px;}
+    .auth-right{max-width:100%;padding:24px 16px;}
+  }
+  .auth-card h1{font-size:1.1rem;font-weight:700;color:var(--blue);margin-bottom:4px}
+  .auth-card .sub{font-size:0.78rem;color:var(--mid);margin-bottom:24px}
+  .auth-tabs{display:flex;border-bottom:2px solid var(--bg);margin-bottom:22px}
+  .auth-tab{padding:8px 0;margin-right:24px;cursor:pointer;font-size:0.88rem;font-weight:600;
+    color:var(--mid);border-bottom:2px solid transparent;margin-bottom:-2px}
+  .auth-tab.active{color:var(--blue);border-bottom-color:var(--blue)}
+  /* Both panels overlap in the same fixed space.
+     The wrapper uses a grid trick: both panels sit in row 1 col 1,
+     so the wrapper is always as tall as the taller panel. The inactive
+     panel is invisible but still occupies its full height in the layout. */
+  .auth-panels-wrap{
+    display: grid;
+  }
+  .auth-panel{
+    grid-row: 1;
+    grid-column: 1;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .auth-panel.active{
+    visibility: visible;
+    pointer-events: auto;
+  }
+  /* FORM */
+  .form-group{margin-bottom:14px}
+  .form-label{font-size:0.72rem;font-weight:700;text-transform:uppercase;
+    letter-spacing:0.05em;color:var(--mid);display:block;margin-bottom:5px}
+  .form-input{width:100%;padding:9px 12px;border:1.5px solid #ddd;border-radius:6px;
+    font-family:var(--font);font-size:0.9rem;outline:none;transition:border-color 0.15s}
+  .form-input:focus{border-color:var(--blue)}
+  /* BUTTONS */
+  .btn{display:inline-block;padding:10px 22px;border-radius:6px;font-family:var(--font);
+    font-size:0.88rem;font-weight:600;cursor:pointer;border:none;transition:opacity 0.15s;width:100%}
+  .btn:hover{opacity:0.85}
+  .btn-primary{background:var(--blue);color:#fff}
+  .btn-danger{background:var(--red);color:#fff}
+  .btn-success{background:var(--green);color:#fff}
+  .btn-sm{width:auto;padding:5px 12px;font-size:0.78rem}
+  .btn-link{background:none;color:var(--blue);text-decoration:underline;font-size:0.82rem;padding:0;width:auto}
+  /* ALERT */
+  .alert{padding:10px 14px;border-radius:6px;font-size:0.82rem;margin-bottom:14px;display:none}
+  .alert-error{background:#f8d7da;color:#721c24}
+  .alert-success{background:#d4edda;color:#155724}
+  .alert-info{background:#d1ecf1;color:#0c5460}
+  /* APP LAYOUT */
+  .header{background:var(--white);border-bottom:2px solid var(--bg);
+    padding:13px clamp(12px,4vw,28px);display:flex;align-items:center;justify-content:space-between;
+    position:sticky;top:0;z-index:100}
+  .header-left h1{font-size:0.95rem;font-weight:700;color:var(--blue)}
+  .header-left .user-email{font-size:0.72rem;color:var(--mid);margin-top:1px}
+  .layout{display:flex;flex:1;overflow-x:hidden;overflow-y:auto;flex-direction:column;min-height:0;}
+  .pill-nav{display:flex;align-items:center;gap:10px;padding:10px clamp(12px,3.5vw,26px);background:var(--white);border-bottom:1px solid #e8e8e8;flex-shrink:0;flex-wrap:wrap;}
+  .nav-pill{padding:6px 18px;border-radius:20px;font-size:0.82rem;font-weight:600;
+    cursor:pointer;border:1.5px solid #ddd;color:var(--mid);background:#fff;transition:all 0.15s;}
+  .nav-pill:hover{border-color:var(--blue);color:var(--blue);}
+  .nav-pill.active{background:var(--blue);color:#fff;border-color:var(--blue);}
+  .main{flex:1;padding:clamp(14px,3vw,26px);overflow-y:auto;min-height:0;background:#fff;}
+  /* PANELS */
+  .panel{display:none}.panel.active{display:block}
+  /* CARDS */
+  .card{background:var(--white);padding:22px;margin-bottom:18px}
+  .card h2{font-size:0.88rem;font-weight:700;color:var(--blue);margin-bottom:16px;
+    text-transform:uppercase;letter-spacing:0.05em}
+  /* INSTANCE CARDS */
+  .instance-card{background:var(--white);border:1px solid #e4e4e4;padding:16px;margin-bottom:12px}
+  .instance-card h3{font-size:0.9rem;font-weight:700;margin-bottom:4px}
+  .instance-meta{font-size:0.73rem;color:var(--mid);margin-bottom:10px}
+  .instance-actions{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+  .badge{padding:2px 9px;border-radius:10px;font-size:0.7rem;font-weight:700;display:inline-block}
+  .badge-active{background:rgba(60,144,82,0.14);color:#2a7040}
+  .badge-stopped{background:rgba(158,47,23,0.12);color:#7a2010}
+  .link-box{background:#f4f6f8;padding:8px 12px;font-size:0.75rem;
+    font-family:monospace;word-break:break-all;border:1px solid #ddd;margin:8px 0}
+  /* TABLE */
+  .data-table{width:100%;border-collapse:collapse;font-size:0.8rem}
+  .data-table th{background:var(--blue);color:#fff;padding:8px 10px;text-align:left;
+    font-size:0.68rem;text-transform:uppercase;letter-spacing:0.04em}
+  .data-table td{padding:8px 10px;border-bottom:1px solid #eee;vertical-align:middle}
+  .data-table tr:hover td{background:rgba(1,103,150,0.03)}
+  .sc-red{color:#c0392b;font-weight:700}.sc-yellow{color:#7f6000;font-weight:700}.sc-green{color:#007a4d;font-weight:700}
+  /* MODAL */
+  .modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.4);z-index:500;
+    overflow-y:auto;padding:30px 16px}
+  .modal-overlay.open{display:block}
+  .modal{background:#fff;width:100%;max-width:min(960px,95%);margin:0 auto;padding:clamp(16px,3vw,26px);position:relative}
+  .modal-close{position:absolute;top:12px;right:14px;background:none;border:none;
+    font-size:1.2rem;cursor:pointer;color:var(--mid)}
+  .modal h2{font-size:0.95rem;font-weight:700;color:var(--blue);margin-bottom:14px}
+  /* CHECKBOX GROUP */
+  .checkbox-group{display:flex;flex-direction:column;gap:8px}
+  .checkbox-item{display:flex;align-items:center;gap:8px;font-size:0.87rem}
+  .checkbox-item input{accent-color:var(--blue);width:15px;height:15px}
+
+  .site-header {
+    background: #fff;
+    border-bottom: 2px solid #dfe0df;
+    padding: 13px clamp(12px,4vw,30px);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-shrink: 0;
+  }
+  .site-header img { height: 38px; }
+  .site-header h1 { font-size: 1rem; font-weight: 700; color: #016796; font-family: var(--font); letter-spacing: -0.01em; }
+  .site-header p  { font-size: 0.72rem; color: var(--mid); margin-top: 1px; }
+
+
+
+  /* ---------- new in v0.3 ---------- */
+  .btn[disabled]{opacity:0.5;cursor:not-allowed}
+  .btn-outline{background:var(--bg);border:1px solid #ccc;color:var(--text)}
+  .btn-soft-danger{background:#fff0f0;color:#9e2f17;border:1px solid #f5c6c6}
+  .instance-actions .divider{width:1px;align-self:stretch;background:#e0e0e0;margin:0 2px}
+  .closed-note{font-size:0.74rem;color:var(--mid);margin-top:8px}
+  .modal.modal-report{max-width:min(900px,96%)}
+  .modal-toolbar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+</style>
+</head>
+<body>
+
+<header class="site-header">
+  <img src="cegis_logo.png" alt="CEGIS" onerror="this.style.display='none'">
+  <div>
+    <h1>Personnel Management Diagnostic Tool</h1>
+    <p>Centre for Effective Governance of Indian States</p>
+  </div>
+</header>
+
+<!-- AUTH SCREEN -->
+<div id="auth-screen" class="auth-wrap">
+  <!-- LEFT: info panel -->
+  <div class="auth-left">
+    <h2>About the PMDT Self-Assessment:</h2>
+    <p>The PMDT self-assessment is a tool that provides a snapshot of personnel management maturity across four key functions - Staffing, Recruitment, Learning &amp; Development, and Performance Management.</p>
+    <p>The objective is to identify strengths and areas of development to support more effective personnel management practices within your organisation / department.</p>
+    <p>Please go through the <a href="https://docs.google.com/document/d/1GwaL7zuG2jss2037lYfkseWBRbZIBLDAexFggY32r0I/edit?usp=sharing" target="_blank" rel="noopener noreferrer">linked document</a> detailing out the tool.</p>
+  </div>
+  <!-- RIGHT: sign-in card (there is no "Create Account": admins are added in Supabase) -->
+  <div class="auth-right">
+  <div class="auth-card">
+    <h1>Admin sign in</h1>
+    <p class="sub">For survey administrators only.</p>
+    <div class="alert alert-error" id="login-err"></div>
+    <div class="alert alert-success" id="login-ok"></div>
+    <div class="form-group">
+      <label class="form-label" for="login-email">Email</label>
+      <input class="form-input" id="login-email" type="email" placeholder="you@example.com"
+        onkeydown="if(event.key==='Enter')doLogin()">
+    </div>
+    <div class="form-group">
+      <label class="form-label" for="login-pass">Password</label>
+      <input class="form-input" id="login-pass" type="password" placeholder="Your password"
+        onkeydown="if(event.key==='Enter')doLogin()">
+    </div>
+    <button class="btn btn-primary" id="btn-login" onclick="doLogin()">Sign In</button>
+    <div style="text-align:center;margin-top:12px;">
+      <button class="btn-link btn" onclick="doForgotPassword()">Forgot password?</button>
+    </div>
+    <p style="margin-top:20px;font-size:0.75rem;color:var(--mid);line-height:1.6;border-top:1px solid #eee;padding-top:14px;">
+      Admin accounts are created by the CEGIS team. If you need access, please contact them.
+    </p>
+  </div>
+  </div>
+</div>
+
+<!-- SET NEW PASSWORD: shown when the admin opens the link from a "forgot password" email -->
+<div id="reset-screen" class="auth-wrap" style="display:none;">
+  <div class="auth-right" style="max-width:100%;">
+  <div class="auth-card">
+    <h1>Set a new password</h1>
+    <p class="sub">Choose a new password for your admin account.</p>
+    <div class="alert alert-error" id="reset-err"></div>
+    <div class="form-group">
+      <label class="form-label" for="reset-pass">New password (at least 8 characters)</label>
+      <input class="form-input" id="reset-pass" type="password" autocomplete="new-password">
+    </div>
+    <div class="form-group">
+      <label class="form-label" for="reset-pass2">Type it again</label>
+      <input class="form-input" id="reset-pass2" type="password" autocomplete="new-password"
+        onkeydown="if(event.key==='Enter')saveNewPassword()">
+    </div>
+    <button class="btn btn-primary" onclick="saveNewPassword()">Save new password</button>
+  </div>
+  </div>
+</div>
+
+<!-- PROFILE SETUP SCREEN: shown once after the admin's first sign-in.
+     The details are saved to the account and copied onto every instance. -->
+<div id="profile-setup-screen" class="auth-wrap" style="display:none;">
+  <div class="auth-card" style="max-width:520px;">
+    <h2 style="font-size:1rem;font-weight:700;color:var(--blue);margin-bottom:6px;">Your Details</h2>
+    <p style="font-size:0.8rem;color:var(--mid);margin-bottom:20px;">
+      This is a one-time setup. These details will be saved to your account and
+      added automatically to every survey instance you create. You will not need
+      to enter them again.
+    </p>
+    <div class="alert alert-error" id="profile-setup-err"></div>
+
+    <div style="display:flex;gap:12px;flex-wrap:wrap;">
+      <div class="form-group" style="flex:1;min-width:180px;">
+        <label class="form-label" for="ps-name">Full Name</label>
+        <input class="form-input" id="ps-name" type="text" placeholder="e.g. Rahul Sharma" maxlength="100">
+      </div>
+      <div class="form-group" style="flex:1;min-width:180px;">
+        <label class="form-label" for="ps-position">Position / Designation</label>
+        <input class="form-input" id="ps-position" type="text" placeholder="e.g. Joint Secretary" maxlength="100">
+      </div>
+    </div>
+
+    <!-- Phone (email is taken automatically from the login account) -->
+    <div class="form-group">
+      <label class="form-label" for="ps-phone">Official Phone Number</label>
+      <input class="form-input" id="ps-phone" type="tel" placeholder="e.g. 9876543210"
+        maxlength="10" inputmode="numeric"
+        oninput="this.value=this.value.replace(/[^0-9]/g,'')">
+    </div>
+
+    <!-- Ministry / Department / Organisation (at least one required) -->
+    <p style="font-size:0.72rem;color:var(--mid);margin:2px 0 8px;">
+      Fill in at least one of the three fields below.
+    </p>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;">
+      <div class="form-group" style="flex:1;min-width:130px;">
+        <label class="form-label" for="ps-ministry">Ministry</label>
+        <input class="form-input" id="ps-ministry" type="text" placeholder="e.g. Ministry of Finance" maxlength="150">
+      </div>
+      <div class="form-group" style="flex:1;min-width:130px;">
+        <label class="form-label" for="ps-dept">Department</label>
+        <input class="form-input" id="ps-dept" type="text" placeholder="e.g. Dept of Expenditure" maxlength="150">
+      </div>
+      <div class="form-group" style="flex:1;min-width:130px;">
+        <label class="form-label" for="ps-org">Organisation</label>
+        <input class="form-input" id="ps-org" type="text" placeholder="e.g. CEGIS Foundation" maxlength="150">
+      </div>
+    </div>
+
+    <button class="btn btn-primary" onclick="saveProfileSetup()">Save and Continue</button>
+    <div style="text-align:center;margin-top:10px;">
+      <button class="btn-link btn" onclick="doSignout()">Cancel and sign out</button>
+    </div>
+  </div>
+</div>
+
+<!-- APP (shown after sign-in) -->
+<div id="app" style="display:none;flex:1;overflow-x:hidden;overflow-y:auto;flex-direction:column;min-height:0;">
+  <div style="background:#f4f6f8;border-bottom:1px solid #e0e0e0;padding:8px clamp(12px,4vw,28px);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div style="font-size:0.75rem;color:#555;">Signed in as <span id="user-email-display" style="font-weight:600;"></span></div>
+    <button class="btn btn-sm" style="background:transparent;color:#9e2f17;border:1px solid #f5c6c6;width:auto" onclick="doSignout()">Sign Out</button>
+  </div>
+
+  <div class="layout">
+    <nav class="pill-nav">
+      <div class="nav-pill active" id="pill-instances" onclick="showPanel('instances','pill-instances')">My Instances</div>
+      <div class="nav-pill" id="pill-create" onclick="showPanel('create','pill-create')">Create Instance</div>
+    </nav>
+
+    <main class="main">
+      <!-- INSTANCES -->
+      <div id="panel-instances" class="panel active">
+        <div class="card">
+          <h2>My Survey Instances</h2>
+          <div id="instances-list"><p style="color:var(--mid);font-size:0.85rem;">Loading...</p></div>
+        </div>
+      </div>
+
+      <!-- CREATE -->
+      <div id="panel-create" class="panel">
+        <div class="card" style="max-width:500px">
+          <h2>Create New Instance</h2>
+          <div class="alert alert-error" id="create-err"></div>
+          <div class="alert alert-success" id="create-ok"></div>
+
+          <div class="form-group">
+            <label class="form-label" for="new-name">Instance Name</label>
+            <input class="form-input" id="new-name" maxlength="150" placeholder="e.g. DE&amp;S Telangana - December 2026">
+          </div>
+
+          <!-- Filled in by buildFunctionCheckboxes() with the question count per function -->
+          <div class="form-group">
+            <label class="form-label">PM Functions to Include</label>
+            <div class="checkbox-group" id="fn-checkboxes"></div>
+          </div>
+
+          <button class="btn btn-primary" id="btn-create" onclick="createInstance()" style="width:auto;padding:10px 28px;">Create &amp; Generate Link</button>
+          <div id="new-link-box" style="display:none;margin-top:18px;">
+            <div style="font-size:0.8rem;font-weight:600;color:var(--green);margin-bottom:6px;">Instance created. Share this link:</div>
+            <div class="link-box" id="new-link-text"></div>
+            <button class="btn btn-sm btn-primary" style="margin-top:8px" onclick="copyNewLink()">Copy Link</button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- MODAL (used for the responses table and the aggregated report) -->
+<div class="modal-overlay" id="modal" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modal-box">
+    <button class="modal-close" onclick="closeModal()" aria-label="Close">✕</button>
+    <h2 id="modal-title"></h2>
+    <div id="modal-body"></div>
+  </div>
+</div>
+
+<script>
+// ================================================================
+// CONFIG
+// ================================================================
+const SUPA_URL = 'https://vcziwbqqzunbdaxtgxyj.supabase.co';
+const SUPA_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZjeml3YnFxenVuYmRheHRneHlqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU1Nzc3MDIsImV4cCI6MjA5MTE1MzcwMn0.rH0E3oKFv1C5q5IVejp9Uany1ojfRjzdSwJdQ3S4miY';
+
+// Supabase client: handles sign-in and all database calls
+const db = supabase.createClient(SUPA_URL, SUPA_KEY);
+
+// Table names (new tables for the 50-question tool; old tables are left alone)
+const T_INSTANCES = 'pmdt_instances';
+const T_RESPONSES = 'pmdt_responses';
+
+// Text of the "preliminary report" box on the AGGREGATED report.
+// {N} is replaced with the number of participants.
+const AGGREGATE_DISCLAIMER =
+  'This is a preliminary report generated from the responses of all {N} participant(s) who completed ' +
+  'this survey. Scores pool every participant\'s answers, using the same weights as the individual reports. ' +
+  'The responses are self-assessments and have not been independently verified, validated or moderated. ' +
+  'The report does not constitute an official evaluation, audit or rating of the department, its officials ' +
+  'or its performance, and should not be relied upon, cited or construed as such. It is intended only to ' +
+  'support reflection and further discussion. A detailed report will be prepared later.';
+
+// ================================================================
+// STATE
+// ================================================================
+let currentUser = null;
+let instancesById = {};          // the admin's instances, by id
+let inPasswordRecovery = false;  // true while the "set new password" screen is showing
+
+// ================================================================
+// START-UP
+// ================================================================
+window.addEventListener('load', async () => {
+  buildFunctionCheckboxes();
+
+  // Listen for sign in / sign out / password-recovery links
+  db.auth.onAuthStateChange((event, session) => {
+    if (event === 'PASSWORD_RECOVERY') {
+      // The admin clicked the link in a "forgot password" email
+      inPasswordRecovery = true;
+      showScreen('reset');
+      return;
+    }
+    if (event === 'SIGNED_IN' && session && !inPasswordRecovery) {
+      // Supabase can fire SIGNED_IN again (e.g. when the tab regains focus).
+      // Skip it if this user is already loaded, so the page doesn't reload itself.
+      if (currentUser && currentUser.id === session.user.id) return;
+      onLogin(session.user);
+    } else if (event === 'SIGNED_OUT') {
+      onLogout();
+    }
+  });
+
+  // Already signed in from an earlier visit? Go straight in.
+  const { data: { session } } = await db.auth.getSession();
+  if (inPasswordRecovery) return;
+  if (session) onLogin(session.user);
+  else showScreen('auth');
+});
+
+// Hide every screen, then show one
+function showScreen(name) {
+  ['auth-screen', 'reset-screen', 'profile-setup-screen', 'app'].forEach(id => {
+    document.getElementById(id).style.display = 'none';
+  });
+  const map = { 'auth': 'auth-screen', 'reset': 'reset-screen', 'profile-setup': 'profile-setup-screen', 'app': 'app' };
+  document.getElementById(map[name]).style.display = 'flex';
+}
+
+// ================================================================
+// SIGN IN / OUT / PASSWORD
+// ================================================================
+async function doLogin() {
+  const email = document.getElementById('login-email').value.trim();
+  const pass  = document.getElementById('login-pass').value;
+  if (!email || !pass) { showAlert('login-err', 'Please fill in all fields.'); return; }
+  showAlert('login-err', '');
+  const btn = document.getElementById('btn-login');
+  btn.disabled = true;
+  const { error } = await db.auth.signInWithPassword({ email, password: pass });
+  btn.disabled = false;
+  if (error) { showAlert('login-err', error.message); return; }
+  // Success: onAuthStateChange (above) calls onLogin()
+}
+
+async function doForgotPassword() {
+  const email = document.getElementById('login-email').value.trim();
+  if (!email) { showAlert('login-err', 'Enter your email above first.'); return; }
+  const { error } = await db.auth.resetPasswordForEmail(email, {
+    redirectTo: location.origin + location.pathname   // brings the admin back to this page
+  });
+  if (error) { showAlert('login-err', error.message); return; }
+  showAlert('login-ok', 'If this email has an admin account, a password reset link has been sent.', 'success');
+}
+
+// Called from the "Set a new password" screen
+async function saveNewPassword() {
+  const p1 = document.getElementById('reset-pass').value;
+  const p2 = document.getElementById('reset-pass2').value;
+  if (p1.length < 8) { showAlert('reset-err', 'Password must be at least 8 characters.'); return; }
+  if (p1 !== p2)     { showAlert('reset-err', 'The two passwords do not match.'); return; }
+  const { error } = await db.auth.updateUser({ password: p1 });
+  if (error) { showAlert('reset-err', error.message); return; }
+  inPasswordRecovery = false;
+  // remove the reset tokens from the address bar
+  history.replaceState(null, '', location.pathname);
+  const { data: { user } } = await db.auth.getUser();
+  alert('Password updated.');
+  onLogin(user);
+}
+
+async function doSignout() { await db.auth.signOut(); }
+
+function onLogout() {
+  currentUser = null;
+  instancesById = {};
+  showScreen('auth');
+}
+
+// ================================================================
+// AFTER SIGN-IN: one-time profile, then the app
+// ================================================================
+function onLogin(user) {
+  currentUser = user;
+  document.getElementById('user-email-display').textContent = user.email;
+  const meta = user.user_metadata || {};
+  if (!meta.creator_name || !meta.creator_name.trim()) {
+    showScreen('profile-setup');     // first sign-in: ask for details once
+  } else {
+    showScreen('app');
+    loadInstances();
+  }
+}
+
+// Saves the one-time profile into the Supabase account (user_metadata)
+async function saveProfileSetup() {
+  const clean = s => (s || '').replace(/[<>]/g, '').trim();
+  const name     = clean(document.getElementById('ps-name').value);
+  const position = clean(document.getElementById('ps-position').value);
+  const phone    = document.getElementById('ps-phone').value.replace(/[^0-9]/g, '');
+  const email    = currentUser && currentUser.email ? currentUser.email : '';
+  const ministry = clean(document.getElementById('ps-ministry').value);
+  const dept     = clean(document.getElementById('ps-dept').value);
+  const org      = clean(document.getElementById('ps-org').value);
+
+  const errors = [];
+  if (!name)                      errors.push('Full name is required.');
+  if (!position)                  errors.push('Position / designation is required.');
+  if (phone.length !== 10)        errors.push('Official phone number must be exactly 10 digits.');
+  if (!ministry && !dept && !org) errors.push('Please fill in at least one of: Ministry, Department, or Organisation.');
+  if (errors.length) { showAlert('profile-setup-err', errors.join(' ')); return; }
+  showAlert('profile-setup-err', '');
+
+  const { error } = await db.auth.updateUser({
+    data: {
+      creator_name: name, creator_position: position, creator_phone: phone, creator_email: email,
+      creator_ministry: ministry, creator_dept: dept, creator_org: org
+    }
+  });
+  if (error) { showAlert('profile-setup-err', 'Could not save your details: ' + error.message); return; }
+
+  const { data: { user } } = await db.auth.getUser();
+  currentUser = user;
+  showScreen('app');
+  loadInstances();
+}
+
+// ================================================================
+// PANELS
+// ================================================================
+function showPanel(name, pillId) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-pill').forEach(n => n.classList.remove('active'));
+  document.getElementById('panel-' + name).classList.add('active');
+  document.getElementById(pillId).classList.add('active');
+  if (name === 'instances') loadInstances();
+}
+
+// One checkbox per PM function, showing how many questions each has
+function buildFunctionCheckboxes() {
+  document.getElementById('fn-checkboxes').innerHTML = PMDT.FUNCTIONS.map(f =>
+    '<label class="checkbox-item"><input type="checkbox" value="' + escHtml(f.name) + '" checked> ' +
+    escHtml(f.name) + ' (' + PMDT.questionsFor([f.name]).length + ' questions)</label>'
+  ).join('');
+}
+
+// Link participants open: survey.html in the same folder as this page
+function surveyUrl(id) {
+  const basePath = location.href.split('#')[0].split('?')[0];
+  return basePath.substring(0, basePath.lastIndexOf('/') + 1) + 'survey.html?instance=' + id;
+}
+
+// ================================================================
+// LOAD + SHOW INSTANCES
+// ================================================================
+async function loadInstances() {
+  const container = document.getElementById('instances-list');
+  container.innerHTML = '<p style="color:var(--mid);font-size:0.85rem;">Loading...</p>';
+
+  // "pmdt_responses(count)" asks Supabase to also count each instance's responses
+  const { data: rows, error } = await db
+    .from(T_INSTANCES)
+    .select('*, pmdt_responses(count)')
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    container.innerHTML = '<p style="color:var(--red);">Error: ' + escHtml(error.message) +
+      '</p><p style="font-size:0.8rem;color:var(--mid);">If this says the table does not exist, run supabase_setup.sql in the Supabase SQL Editor.</p>';
+    return;
+  }
+  if (!rows.length) {
+    container.innerHTML = '<p style="color:var(--mid);font-size:0.85rem;">No instances yet. Use "Create Instance" above.</p>';
+    return;
+  }
+
+  instancesById = {};
+  rows.forEach(inst => {
+    inst.response_count = (inst.pmdt_responses && inst.pmdt_responses[0]) ? inst.pmdt_responses[0].count : 0;
+    instancesById[inst.id] = inst;
+  });
+
+  container.innerHTML = rows.map(inst => {
+    const url      = surveyUrl(inst.id);
+    const safeUrl  = escHtml(url);
+    const isActive = inst.status === 'active';
+    const fns      = PMDT.orderFunctions(inst.functions);
+    const nQs      = PMDT.questionsFor(fns).length;
+    const id       = escHtml(inst.id);
+
+    // Buttons that only make sense once the survey is stopped
+    const closedButtons = isActive ? '' :
+      '<span class="divider"></span>' +
+      '<button class="btn btn-sm btn-success" data-action="report" data-id="' + id + '">Aggregated report</button>' +
+      '<button class="btn btn-sm btn-success" data-action="csv" data-id="' + id + '">⬇ Responses CSV</button>' +
+      '<button class="btn btn-sm btn-outline" data-action="codebook" data-id="' + id + '">⬇ Codebook CSV</button>';
+
+    return '<div class="instance-card">' +
+      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">' +
+        '<div>' +
+          '<h3>' + escHtml(inst.name) + '</h3>' +
+          '<div class="instance-meta">' +
+            'Created ' + fmtDate(inst.created_at) +
+            (inst.stopped_at && !isActive ? ' &middot; Stopped ' + fmtDate(inst.stopped_at) : '') +
+            ' &middot; ' + escHtml(fns.join(', ')) + ' (' + nQs + ' questions)' +
+            ' &middot; <strong>' + inst.response_count + ' response(s)</strong>' +
+          '</div>' +
+        '</div>' +
+        '<span class="badge badge-' + escHtml(inst.status) + '">' + escHtml(inst.status) + '</span>' +
+      '</div>' +
+      '<div class="link-box">' + safeUrl + '</div>' +
+      '<div class="instance-actions">' +
+        '<button class="btn btn-sm btn-primary" data-action="copy" data-url="' + safeUrl + '">Copy Link</button>' +
+        '<button class="btn btn-sm btn-outline" data-action="view" data-id="' + id + '">Responses</button>' +
+        (isActive
+          ? '<button class="btn btn-sm btn-danger" data-action="toggle" data-id="' + id + '" data-status="stopped">Stop</button>'
+          : '<button class="btn btn-sm btn-outline" data-action="toggle" data-id="' + id + '" data-status="active">Restart</button>') +
+        closedButtons +
+        '<span class="divider"></span>' +
+        '<button class="btn btn-sm btn-soft-danger" data-action="del-responses" data-id="' + id + '">Clear Responses</button>' +
+        '<button class="btn btn-sm btn-soft-danger" data-action="del-instance" data-id="' + id + '">Delete</button>' +
+      '</div>' +
+      (isActive ? '<div class="closed-note">Stop the instance to download the responses CSV and the aggregated report.</div>' : '') +
+    '</div>';
+  }).join('');
+
+  // One click handler for all the buttons above
+  container.onclick = function (e) {
+    const btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    const a = btn.dataset.action, id = btn.dataset.id;
+    if (a === 'copy')          copyText(btn.dataset.url);
+    if (a === 'view')          viewResponses(id);
+    if (a === 'toggle')        toggleStatus(id, btn.dataset.status);
+    if (a === 'report')        showAggregateReport(id);
+    if (a === 'csv')           downloadResponsesCsv(id, btn);
+    if (a === 'codebook')      downloadCodebookCsv(id);
+    if (a === 'del-responses') deleteResponses(id);
+    if (a === 'del-instance')  deleteInstance(id);
+  };
+}
+
+// ================================================================
+// CREATE INSTANCE
+// ================================================================
+async function createInstance() {
+  const name = document.getElementById('new-name').value.replace(/[<>]/g, '').trim();
+  const fns  = [...document.querySelectorAll('#fn-checkboxes input:checked')].map(c => c.value);
+  if (!name)       { showAlert('create-err', 'Instance name is required.'); return; }
+  if (!fns.length) { showAlert('create-err', 'Select at least one PM function.'); return; }
+
+  const meta = (currentUser && currentUser.user_metadata) || {};
+  if (!meta.creator_name) {
+    showAlert('create-err', 'Your profile details are missing. Please sign out and sign back in to complete your profile setup.');
+    return;
+  }
+
+  showAlert('create-err', ''); showAlert('create-ok', '');
+  document.getElementById('new-link-box').style.display = 'none';
+  const btn = document.getElementById('btn-create');
+  btn.disabled = true;
+
+  const { data, error } = await db.from(T_INSTANCES).insert({
+    name,
+    functions:        PMDT.orderFunctions(fns),
+    status:           'active',
+    user_id:          currentUser.id,
+    created_by:       currentUser.email,
+    creator_name:     meta.creator_name     || '',
+    creator_position: meta.creator_position || '',
+    creator_phone:    meta.creator_phone    || '',
+    creator_email:    meta.creator_email    || currentUser.email,
+    creator_ministry: meta.creator_ministry || '',
+    creator_dept:     meta.creator_dept     || '',
+    creator_org:      meta.creator_org      || ''
+  }).select().single();
+  btn.disabled = false;
+
+  if (error) { showAlert('create-err', 'Error: ' + error.message); return; }
+
+  document.getElementById('new-link-text').textContent = surveyUrl(data.id);
+  document.getElementById('new-link-box').style.display = 'block';
+  document.getElementById('new-name').value = '';
+  showAlert('create-ok', 'Instance created!', 'success');
+}
+
+function copyNewLink() { copyText(document.getElementById('new-link-text').textContent); }
+
+// ================================================================
+// STOP / RESTART
+// ================================================================
+async function toggleStatus(id, newStatus) {
+  const inst = instancesById[id];
+  const msg = newStatus === 'stopped'
+    ? 'Stop "' + inst.name + '"?\n\nNo more responses will be accepted. You can then download the CSV and the aggregated report.'
+    : 'Restart "' + inst.name + '"?\n\nThe link will accept responses again, and the CSV/report will be hidden until you stop it again.';
+  if (!confirm(msg)) return;
+
+  const { error } = await db.from(T_INSTANCES)
+    .update({ status: newStatus, stopped_at: newStatus === 'stopped' ? new Date().toISOString() : null })
+    .eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  loadInstances();
+}
+
+// ================================================================
+// RESPONSES: load all responses of one instance
+// ================================================================
+async function fetchResponses(id) {
+  const { data, error } = await db.from(T_RESPONSES)
+    .select('*').eq('instance_id', id).order('submitted_at', { ascending: true });
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+// Table of who has responded, with each person's weighted function scores
+async function viewResponses(id) {
+  const inst = instancesById[id];
+  openModal('Responses: ' + inst.name, '<p style="color:var(--mid);">Loading...</p>', false);
+  let rows;
+  try { rows = await fetchResponses(id); }
+  catch (e) { setModalBody('<p style="color:var(--red);">Error: ' + escHtml(e.message) + '</p>'); return; }
+  if (!rows.length) { setModalBody('<p style="color:var(--mid);">No responses yet.</p>'); return; }
+
+  const fns = PMDT.orderFunctions(inst.functions);
+  let html = '<div style="overflow-x:auto"><table class="data-table"><thead><tr>' +
+    '<th>#</th><th>Name</th><th>Position</th><th>Submitted</th>' +
+    fns.map(fn => '<th>' + escHtml(PMDT.fnInfo(fn).short) + '</th>').join('') +
+    '<th></th></tr></thead><tbody>';
+  rows.forEach((row, i) => {
+    const sc = PMDT.computeScores([row.answers], fns);
+    html += '<tr><td>' + (i + 1) + '</td>' +
+      '<td>' + escHtml(row.resp_name) + '</td>' +
+      '<td>' + escHtml(row.resp_position) + '</td>' +
+      '<td>' + fmtDate(row.submitted_at) + '</td>' +
+      fns.map(fn => {
+        const v = sc.byFunction[fn].score;
+        return '<td class="' + scoreClass(v) + '">' + PMDT.fmt(v) + '</td>';
+      }).join('') +
+      '<td><button class="btn btn-sm btn-soft-danger" style="padding:3px 9px" data-action="del-resp" data-id="' + escHtml(row.id) + '">Delete</button></td></tr>';
+  });
+  html += '</tbody></table></div>' +
+    '<div style="margin-top:8px;font-size:0.73rem;color:var(--mid);">' + rows.length +
+    ' response(s). Scores are weighted averages on a 1 to 5 scale.' +
+    (inst.status === 'active' ? ' Stop the instance to download the CSV and the aggregated report.' : '') + '</div>';
+  setModalBody(html);
+
+  document.getElementById('modal-body').onclick = async function (e) {
+    const btn = e.target.closest('[data-action="del-resp"]');
+    if (!btn) return;
+    if (!confirm('Delete this response? This cannot be undone.')) return;
+    const { error } = await db.from(T_RESPONSES).delete().eq('id', btn.dataset.id);
+    if (error) { alert('Error: ' + error.message); return; }
+    viewResponses(id);
+    loadInstances();
+  };
+}
+
+// ================================================================
+// AGGREGATED REPORT (only for stopped instances)
+// ================================================================
+async function buildAggregateHtml(id) {
+  const inst = instancesById[id];
+  const rows = await fetchResponses(id);
+  const fns  = PMDT.orderFunctions(inst.functions);
+  const scores = PMDT.computeScores(rows.map(r => r.answers), fns);   // pooled weighted
+  const orgParts = [inst.creator_ministry, inst.creator_dept, inst.creator_org].filter(Boolean);
+  const details = [
+    ['Survey', inst.name],
+    ['Ministry / Department / Organisation', orgParts.join(', ') || '–'],
+    ['Survey administrator', [inst.creator_name, inst.creator_position].filter(Boolean).join(', ') || '–'],
+    ['Participants', String(rows.length)],
+    ['Survey period', fmtDate(inst.created_at) + ' to ' + (inst.stopped_at ? fmtDate(inst.stopped_at) : '–')],
+    ['Report generated', fmtDate(new Date().toISOString())]
+  ];
+  return {
+    count: rows.length,
+    html: PMDT.reportHTML({
+      title:      'Aggregated Preliminary Report',
+      subtitle:   'Preliminary report',
+      details:    details,
+      disclaimer: AGGREGATE_DISCLAIMER.replace('{N}', rows.length),
+      functions:  fns,
+      scores:     scores,
+      methodNote: 'Each score pools the answers of all ' + rows.length + ' participant(s).'
+    })
+  };
+}
+
+async function showAggregateReport(id) {
+  const inst = instancesById[id];
+  if (inst.status === 'active') { alert('Stop the instance first.'); return; }
+  openModal('Aggregated report: ' + inst.name, '<p style="color:var(--mid);">Loading...</p>', true);
+  let rep;
+  try { rep = await buildAggregateHtml(id); }
+  catch (e) { setModalBody('<p style="color:var(--red);">Error: ' + escHtml(e.message) + '</p>'); return; }
+  if (!rep.count) { setModalBody('<p style="color:var(--mid);">There are no responses for this instance yet.</p>'); return; }
+
+  setModalBody(
+    '<div class="modal-toolbar"><button class="btn btn-sm btn-primary" id="btn-agg-pdf">⬇ Download PDF</button></div>' +
+    rep.html
+  );
+  document.getElementById('btn-agg-pdf').onclick = function () {
+    PMDT.downloadPdf(rep.html,
+      'PMDT_Aggregated_' + PMDT.safeFileName(inst.name) + '_' + new Date().toISOString().split('T')[0] + '.pdf',
+      this);
+  };
+}
+
+// ================================================================
+// CSV DOWNLOADS (only for stopped instances)
+// ================================================================
+
+// Responses CSV: ONE ROW PER PARTICIPANT.
+// Columns: survey + admin details, participant details, consent record,
+// weighted score + maturity level per function, then for every question
+// the option they picked (text) and its score (1-5).
+async function downloadResponsesCsv(id, btn) {
+  const inst = instancesById[id];
+  if (inst.status === 'active') { alert('Stop the instance first.'); return; }
+  btn.disabled = true;
+  try {
+    const rows = await fetchResponses(id);
+    if (!rows.length) { alert('No responses to download for this instance.'); return; }
+    const fns = PMDT.orderFunctions(inst.functions);
+    const qs  = PMDT.questionsFor(fns);
+
+    // header row
+    const header = [
+      'Instance', 'Instance ID', 'Ministry', 'Department', 'Organisation', 'Admin Name', 'Admin Position',
+      'Respondent #', 'Response ID', 'Name', 'Position', 'Phone', 'Email', 'Years in Position', 'Years in Service',
+      'Submitted At', 'Consent Given', 'Consent Recorded At', 'Notice Version'
+    ];
+    fns.forEach(fn => header.push(fn + ' score (weighted)', fn + ' maturity'));
+    qs.forEach(q => header.push('Q' + q.id + ' option', 'Q' + q.id + ' score'));
+
+    // one row per participant
+    const out = [header];
+    rows.forEach((r, i) => {
+      const sc = PMDT.computeScores([r.answers], fns);
+      const line = [
+        inst.name, inst.id, inst.creator_ministry || '', inst.creator_dept || '', inst.creator_org || '',
+        inst.creator_name || '', inst.creator_position || '',
+        i + 1, r.id, r.resp_name, r.resp_position, r.resp_phone, r.resp_email,
+        r.resp_yrs_pos == null ? '' : r.resp_yrs_pos, r.resp_yrs_svc == null ? '' : r.resp_yrs_svc,
+        fmtDateTime(r.submitted_at), r.consent_given ? 'Yes' : 'No',
+        r.consent_at ? fmtDateTime(r.consent_at) : '', r.consent_version || ''
+      ];
+      fns.forEach(fn => {
+        const v = sc.byFunction[fn].score;
+        const m = PMDT.maturity(v);
+        line.push(v == null ? '' : v.toFixed(2), m ? m.label : '');
+      });
+      qs.forEach(q => {
+        const s = Number(r.answers[q.id]);
+        const ok = s >= 1 && s <= 5;
+        line.push(ok ? q.options[s - 1] : '', ok ? s : '');
+      });
+      out.push(line);
+    });
+
+    PMDT.saveCsv(PMDT.toCsv(out),
+      'PMDT_Responses_' + PMDT.safeFileName(inst.name) + '_' + new Date().toISOString().split('T')[0] + '.csv');
+  } catch (e) {
+    alert('Download failed: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Codebook CSV: one row per question in this instance, so the
+// "Q1 ... Q50" columns of the responses CSV can be looked up.
+function downloadCodebookCsv(id) {
+  const inst = instancesById[id];
+  const qs = PMDT.questionsFor(inst.functions);
+  const out = [['Question #', 'PM Function', 'Focus Area', 'Theme', 'Weight', 'Question',
+                'Option 1 (score 1)', 'Option 2 (score 2)', 'Option 3 (score 3)', 'Option 4 (score 4)', 'Option 5 (score 5)']];
+  qs.forEach(q => out.push([q.id, q.fn, q.fa, q.theme, q.weight, q.q].concat(q.options)));
+  PMDT.saveCsv(PMDT.toCsv(out), 'PMDT_Codebook_' + PMDT.safeFileName(inst.name) + '.csv');
+}
+
+// ================================================================
+// DELETE
+// ================================================================
+async function deleteResponses(id) {
+  const inst = instancesById[id];
+  if (!confirm('Delete ALL responses for "' + inst.name + '"? This cannot be undone.')) return;
+  const { error } = await db.from(T_RESPONSES).delete().eq('instance_id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  alert('Responses deleted.');
+  loadInstances();
+}
+
+async function deleteInstance(id) {
+  const inst = instancesById[id];
+  if (!confirm('Delete instance "' + inst.name + '" and ALL its responses? This cannot be undone.')) return;
+  // responses are removed automatically by the database (on delete cascade)
+  const { error } = await db.from(T_INSTANCES).delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  alert('Instance deleted.');
+  loadInstances();
+}
+
+// ================================================================
+// MODAL
+// ================================================================
+function openModal(title, bodyHtml, wide) {
+  document.getElementById('modal-title').textContent = title;
+  document.getElementById('modal-box').classList.toggle('modal-report', !!wide);
+  setModalBody(bodyHtml);
+  document.getElementById('modal').classList.add('open');
+}
+function setModalBody(html) { document.getElementById('modal-body').innerHTML = html; }
+function closeModal() {
+  document.getElementById('modal').classList.remove('open');
+  document.getElementById('modal-body').onclick = null;
+}
+
+// ================================================================
+// HELPERS
+// ================================================================
+function scoreClass(v) { if (v == null || isNaN(v)) return ''; return v <= 1 ? 'sc-red' : v <= 3 ? 'sc-yellow' : 'sc-green'; }
+function escHtml(s) { return PMDT.esc(s); }
+function fmtDate(iso) { return new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }); }
+function fmtDateTime(iso) { return new Date(iso).toLocaleString('en-GB'); }
+function copyText(text) {
+  navigator.clipboard.writeText(text).then(() => alert('Copied!')).catch(() => prompt('Copy this link:', text));
+}
+function showAlert(id, msg, type) {
+  const el = document.getElementById(id); if (!el) return;
+  el.textContent = msg; el.className = 'alert alert-' + (type || 'error');
+  el.style.display = msg ? 'block' : 'none';
+}
+</script>
+<footer style="flex-shrink:0;background:#fff;border-top:2px solid #dfe0df;
+  text-align:center;padding:8px 20px;font-size:0.72rem;color:#555;z-index:100;">
+  Designed and developed by the <a href="https://cegis.org" target="_blank" rel="noopener noreferrer"
+    style="color:#016796;font-weight:600;text-decoration:none;">CEGIS Foundation</a>
+  &nbsp;&middot;&nbsp; Version 0.3 &nbsp;&middot;&nbsp; Updated 4 December 2026
+</footer>
+</body>
+</html>

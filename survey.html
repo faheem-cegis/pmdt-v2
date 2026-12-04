@@ -1,0 +1,1533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!--
+  PMDT SURVEY PAGE (participants)  -  version 0.3, 50-question tool
+  ------------------------------------------------------------------
+  Flow: Welcome + consent -> Your details -> Questions -> Results (one-page report)
+
+  SECURITY NOTES
+  1. Content-Security-Policy: only allows scripts from known CDNs.
+  2. Everything a person types is escaped (PMDT.esc) before it is shown,
+     so no one can inject code into the page.
+  3. This page cannot read any table. It can only call two Supabase
+     functions: pmdt_get_survey (reads one instance) and
+     pmdt_submit_response (saves one survey). The database itself checks
+     that the survey is still open and that every answer is valid.
+  4. No personal data is stored in the browser (no localStorage).
+  5. Questions, weights and scoring live in pmdt-core.js (shared with
+     the admin page), and report styles in pmdt-report.css.
+  ------------------------------------------------------------------
+-->
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'self';
+           script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com;
+           style-src 'self' 'unsafe-inline';
+           connect-src https://*.supabase.co;
+           img-src 'self' data:;
+           font-src 'self';">
+<title>Personnel Management Diagnostic Tool</title>
+<!-- html2pdf: turns the report into a PDF in the browser -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<!-- Shared question list + scoring + report builder -->
+<script src="pmdt-core.js"></script>
+<link rel="stylesheet" href="pmdt-report.css">
+<style>
+  :root {
+    --cegis-blue:   #016796;
+    --red-dark:     #9e2f17;
+    --green-light:  #3c9052;
+    --yellow-ochre: #d3a518;
+    --orange-dark:  #cc7003;
+    --cherry-light: #b77967;
+    --bg-grey:      #dfe0df;
+    --white:        #ffffff;
+    --text-dark:    #1a1a1a;
+    --text-mid:     #555555;
+    --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  /* overflow:hidden on html/body was clipping content at high zoom levels.
+     min-height keeps the layout full-screen normally; overflow-x:hidden prevents
+     horizontal scroll without trapping content vertically when zoomed. */
+  html { height: 100%; }
+  body { min-height: 100%; overflow-x: hidden; }
+
+  body {
+    font-family: var(--font);
+    background: var(--white);
+    color: var(--text-dark);
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* SCREENS */
+  /* overflow-x:hidden prevents horizontal scroll; overflow-y:auto allows vertical
+     scrolling when zoomed in, so content is never clipped and unreachable. */
+  .screen { display: none; flex: 1; flex-direction: column; overflow-x: hidden; overflow-y: auto; }
+  .screen.active { display: flex; }
+
+  /* HEADER */
+  .header {
+    background: var(--white);
+    padding: 13px clamp(12px,4vw,30px);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-shrink: 0;
+    border-bottom: 2px solid var(--bg-grey);
+    z-index: 200;
+  }
+  .header img { height: 38px; }
+  .header-text h1 {
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--cegis-blue);
+    font-family: var(--font);
+    letter-spacing: -0.01em;
+  }
+  .header-text p {
+    font-size: 0.72rem;
+    color: var(--text-mid);
+    margin-top: 1px;
+  }
+
+  /* WELCOME SCROLL BODY */
+  .scroll-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: clamp(18px,3.5vw,34px) clamp(14px,3.5vw,28px) clamp(40px,7vw,70px);
+    scrollbar-gutter: stable;
+  }
+  .content { max-width: 760px; margin: 0 auto; width: 100%; }
+
+  .welcome-hero {
+    background: var(--white);
+    border-radius: 0;
+    /* padding shrinks on small screens / when zoomed in */
+    padding: clamp(20px,5vw,42px) clamp(16px,5vw,42px) clamp(18px,4vw,34px);
+    box-shadow: none;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .welcome-hero h2 {
+    /* font scales between 1.25rem (small/zoomed) and 1.8rem (large screens) */
+    font-size: clamp(1.25rem,3.5vw,1.8rem);
+    font-weight: 800;
+    color: var(--cegis-blue);
+    margin-bottom: 12px;
+    letter-spacing: -0.02em;
+    font-family: var(--font);
+  }
+  .welcome-hero p { color: var(--text-mid); line-height: 1.7; font-size: 0.95rem; margin-bottom: 12px; }
+
+  .stats-row { display: flex; gap: 12px; margin: 22px 0 28px; flex-wrap: wrap; }
+  .stat-card {
+    flex: 1; min-width: 100px;
+    background: var(--bg-grey); border-radius: 8px; padding: 15px 12px; text-align: center;
+  }
+  .stat-card .num { font-size: clamp(1.3rem,2.5vw,1.85rem); font-weight: 800; color: var(--cegis-blue); letter-spacing: -0.02em; }
+  .stat-card .lbl { font-size: 0.72rem; color: var(--text-mid); margin-top: 2px; }
+
+  .fn-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 30px; }
+  .fn-pill { padding: 5px 13px; border-radius: 20px; font-size: 0.78rem; font-weight: 600; color: var(--white); }
+  .pill-staffing    { background: var(--cegis-blue); }
+  .pill-recruitment { background: var(--red-dark); }
+  .pill-ld          { background: var(--green-light); }
+  .pill-pm          { background: var(--yellow-ochre); }
+
+  /* BUTTONS */
+  .btn {
+    display: inline-block; padding: 11px 26px; border-radius: 7px;
+    font-family: var(--font); font-size: 0.92rem; font-weight: 600;
+    cursor: pointer; border: none; transition: opacity 0.15s, transform 0.1s;
+  }
+  .btn:hover  { opacity: 0.84; }
+  .btn:active { transform: scale(0.98); }
+  .btn-primary   { background: var(--cegis-blue); color: var(--white); }
+  .btn-secondary { background: transparent; color: var(--cegis-blue); border: 2px solid var(--cegis-blue); }
+  .btn-lg { padding: 13px 38px; font-size: 1rem; }
+
+  /* SURVEY LAYOUT: sidebar + main */
+  #screen-survey {
+    flex-direction: row;
+    /* overflow-x:hidden prevents horizontal bleed; y scrolls if needed when zoomed */
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  /* LEFT SIDEBAR */
+  .survey-sidebar {
+    /* clamp: never narrower than 180px, ideally 20% of parent, never wider than 260px.
+       This replaces the fixed 210px that wouldn't adapt when zoomed or on tablets. */
+    width: clamp(180px,20%,260px);
+    flex-shrink: 0;
+    background: var(--white);
+    border-right: 1px solid #e2e2e2;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 0;
+  }
+  .sidebar-title {
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--text-mid);
+    padding: 0 16px 10px;
+  }
+  .sidebar-item {
+    padding: 10px 16px;
+    cursor: pointer;
+    border-left: 4px solid transparent;
+    transition: all 0.15s;
+  }
+  .sidebar-item:hover { background: rgba(1,103,150,0.05); }
+  .sidebar-item.active { border-left-color: var(--cegis-blue); border-left-width: 5px; background: rgba(1,103,150,0.10); }
+  .sidebar-item.completed { border-left-color: var(--green-light); border-left-width: 5px; background: rgba(60,144,82,0.13); }
+  .si-name { font-size: 0.83rem; font-weight: 600; color: var(--text-dark); display: block; }
+  .si-count { font-size: 0.7rem; color: var(--text-mid); }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding: 14px 16px;
+    border-top: 1px solid #eeeeee;
+  }
+  .sidebar-pct-card {
+    background: var(--bg-grey);
+    border-radius: 8px;
+    padding: 12px 10px 8px;
+    text-align: center;
+    margin-bottom: 10px;
+  }
+  .sidebar-pct-num {
+    /* scales between 1.6rem (small/zoomed) and 2.4rem (desktop) */
+    font-size: clamp(1.6rem,3vw,2.4rem);
+    font-weight: 300;
+    color: var(--cegis-blue);
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+  .sidebar-pct-sym {
+    font-size: 1.1rem;
+    font-weight: 700;
+    color: var(--cegis-blue);
+    vertical-align: super;
+  }
+  .sidebar-progress-label {
+    font-size: 0.68rem; color: var(--text-mid); margin-bottom: 6px;
+    text-align: center;
+  }
+  .sidebar-progress-track { background: var(--bg-grey); border-radius: 4px; height: 5px; overflow: hidden; margin-top: 6px; }
+  .sidebar-progress-fill  { height: 100%; background: var(--cegis-blue); border-radius: 4px; transition: width 0.4s; }
+
+  /* RIGHT PANEL: scrolls like Airtable */
+  .survey-main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+
+  /* Section header fades only on section change */
+  #section-header-wrap .section-header {
+    transition: opacity 0.22s ease;
+  }
+  #section-header-wrap.fading .section-header {
+    opacity: 0;
+  }
+  #section-header-wrap.fade-in .section-header {
+    animation: fadeIn 0.28s ease forwards;
+  }
+  .survey-questions-wrap {
+    /* horizontal padding narrows on small screens / when zoomed */
+    padding: clamp(12px,2.5vw,20px) clamp(14px,4vw,32px) clamp(10px,2vw,16px);
+    flex: 1;
+  }
+
+
+  /* SECTION HEADER */
+  .section-header {
+    border-radius: 0;
+    padding: 15px 20px;
+    margin-bottom: 20px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .sh-staffing    { background: var(--cegis-blue); }
+  .sh-recruitment { background: var(--red-dark); }
+  .sh-ld          { background: var(--green-light); }
+  .sh-pm          { background: var(--yellow-ochre); }
+
+  .section-header h3 { font-size: 1.08rem; font-weight: 700; color: var(--white); font-family: var(--font); }
+  .section-header p  { color: rgba(255,255,255,0.78); font-size: 0.77rem; margin-top: 1px; }
+  .sh-icon { font-size: 1.6rem; line-height: 1; }
+
+  /* QUESTION CARDS */
+  .question-card {
+    background: var(--white);
+    border-radius: 8px;
+    padding: 22px 22px 18px;
+    margin-bottom: 12px;
+    box-shadow: 0 1px 5px rgba(0,0,0,0.05);
+    border-left: 3px solid #e0e0e0;
+    transition: border-color 0.22s;
+  }
+  .question-card.answered { border-left-color: var(--green-light); }
+
+  .q-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; flex-wrap: wrap; }
+  .q-fa-badge {
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--bg-grey);
+    color: var(--text-mid);
+  }
+  .q-text {
+    font-size: 1.05rem;
+    color: var(--text-dark);
+    line-height: 1.6;
+    margin-bottom: 15px;
+    font-weight: 500;
+  }
+
+  /* RESPONSE OPTIONS: circle only, no numbers */
+  .response-options { display: flex; flex-direction: column; gap: 6px; }
+  .response-options input[type="radio"] { display: none; }
+
+  .response-label {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 13px;
+    border-radius: 7px;
+    border: 1.5px solid #e6e6e6;
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s;
+    font-size: 0.85rem;
+    color: var(--text-mid);
+    line-height: 1.5;
+  }
+  .response-label:hover {
+    border-color: var(--cegis-blue);
+    background: rgba(1,103,150,0.03);
+  }
+
+  /* Custom radio circle: plain circle, no numbers */
+  .radio-circle {
+    width: 17px; height: 17px;
+    border-radius: 50%;
+    border: 2px solid #c8c8c8;
+    flex-shrink: 0;
+    margin-top: 2px;
+    display: flex; align-items: center; justify-content: center;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .radio-dot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--white);
+    opacity: 0;
+    transition: opacity 0.14s;
+  }
+
+  .response-options input[type="radio"]:checked + .response-label {
+    border-color: var(--cegis-blue);
+    background: rgba(1,103,150,0.06);
+    color: var(--text-dark);
+    font-weight: 500;
+  }
+  .response-options input[type="radio"]:checked + .response-label .radio-circle {
+    border-color: var(--cegis-blue);
+    background: var(--cegis-blue);
+  }
+  .response-options input[type="radio"]:checked + .response-label .radio-dot { opacity: 1; }
+
+  /* SECTION NAV */
+  .section-nav {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 32px;
+    background: transparent;
+    flex-shrink: 0;
+    position: sticky;
+    bottom: 0;
+    z-index: 50;
+  }
+  .warning-banner {
+    background: #fff8e1; border: 1px solid var(--yellow-ochre);
+    color: #6b4c00; border-radius: 7px; padding: 9px 14px;
+    font-size: 0.83rem; display: none;
+  }
+
+
+  /* RESPONSIVE */
+  /* ═══════════════════════════════════════════════════════
+     RESPONSIVE: adapts to window size
+  ═══════════════════════════════════════════════════════ */
+
+  /* LARGE DESKTOP (>1200px) */
+  /* Note: .survey-sidebar width is now handled by clamp() above, so no override needed here */
+  @media (min-width: 1200px) {
+    .content        { max-width: 960px; }
+    .q-text-fixed   { font-size: 1.2rem; }
+    .response-options-fixed .response-label { font-size: 1rem; }
+  }
+
+  /* MEDIUM (768px-1199px): default, already tuned */
+
+  /* SMALL TABLET (600px–767px) */
+  @media (max-width: 767px) {
+    /* Collapse sidebar to a top strip */
+    #screen-survey { flex-direction: column; }
+    .survey-sidebar {
+      width: 100%;
+      flex-direction: row;
+      padding: 10px 14px;
+      border-right: none;
+      border-bottom: 1px solid #e2e2e2;
+      overflow-x: auto;
+      overflow-y: hidden;
+      flex-shrink: 0;
+      align-items: center;
+      gap: 8px;
+    }
+    .sidebar-title  { display: none; }
+    .sidebar-item {
+      padding: 6px 12px;
+      border-left: none;
+      border-bottom: 3px solid transparent;
+      border-radius: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .sidebar-item.active {
+      border-left-color: transparent;
+      border-bottom-color: var(--cegis-blue);
+    }
+    .si-count       { display: none; }
+    .sidebar-footer {
+      margin-top: 0;
+      margin-left: auto;
+      border-top: none;
+      border-left: 1px solid #eee;
+      padding: 4px 12px;
+      white-space: nowrap;
+    }
+    .sidebar-pct-card { margin-bottom: 0; padding: 4px 8px; }
+    .sidebar-pct-num  { font-size: 1.4rem; }
+    .sidebar-progress-label { display: none; }
+    .sidebar-progress-track { display: none; }
+
+    /* Survey main */
+    .survey-questions-wrap { padding: 16px 16px 10px; }
+    .survey-main { overflow-y: auto; }
+    .section-nav { padding: 10px 16px; }
+    #dots-container { padding: 6px 16px 4px; }
+    #warning-banner { margin: 6px 16px 2px !important; }
+
+    /* Question card */
+    .question-card-carousel { padding: 18px 16px 16px; }
+    .q-text-fixed   { font-size: 1rem; min-height: 3.5rem; }
+    .response-options-fixed { height: auto; min-height: 260px; }
+    .response-options-fixed .response-label { font-size: 0.9rem; padding: 10px 12px; }
+
+    /* Welcome / profile */
+    .welcome-hero   { padding: 24px 18px 22px; }
+    .content        { padding: 0; }
+    .stats-row      { gap: 8px; }
+    .stat-card      { padding: 12px 8px; }
+    .stat-card .num { font-size: 1.5rem; }
+    .fn-pills       { gap: 6px; }
+    .fn-pill        { font-size: 0.72rem; padding: 4px 10px; }
+    .form-row.two-col,
+    .form-row.three-col { flex-direction: column; }
+  }
+
+  /* MOBILE (< 480px) */
+  @media (max-width: 479px) {
+    html, body { font-size: 14px; }
+    .header { padding: 10px 12px; gap: 10px; }
+    .header img { height: 30px; }
+    .header-text h1 { font-size: 0.85rem; }
+    .header-text p  { display: none; }
+
+    .welcome-hero   { padding: 20px 14px; }
+    .welcome-hero h2 { font-size: 1.3rem; }
+    .fn-pills { gap: 5px; }
+
+    .q-text-fixed   { font-size: 0.95rem; }
+    .response-options-fixed .response-label { font-size: 0.85rem; padding: 9px 10px; }
+    .q-counter      { font-size: 0.65rem; }
+
+
+    .section-nav  { padding: 8px 12px; }
+    .btn          { padding: 9px 18px; font-size: 0.85rem; }
+  }
+
+
+  /* PROFILE FORM */
+  .profile-form { display: flex; flex-direction: column; gap: 16px; width: 100%; }
+  .form-row { display: flex; gap: 16px; flex-wrap: wrap; width: 100%; }
+  .form-row.two-col   > .form-group { flex: 1; min-width: 200px; }
+  .form-row.three-col > .form-group { flex: 1; min-width: 150px; }
+  .form-group { display: flex; flex-direction: column; gap: 5px; }
+  .form-label {
+    font-size: 0.78rem; font-weight: 700; color: var(--text-dark);
+    text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .form-label .req { color: var(--red-dark); }
+  .form-input {
+    padding: 9px 12px;
+    border: 1.5px solid #ddd;
+    border-radius: 7px;
+    font-family: var(--font);
+    font-size: 0.9rem;
+    color: var(--text-dark);
+    width: 100%;
+    background: var(--white);
+    transition: border-color 0.15s;
+    outline: none;
+  }
+  .form-input:focus { border-color: var(--cegis-blue); }
+  .form-input.error { border-color: var(--red-dark); background: rgba(158,47,23,0.04); }
+  .profile-error {
+    background: rgba(158,47,23,0.08); border: 1px solid var(--red-dark);
+    color: var(--red-dark); border-radius: 7px; padding: 10px 14px;
+    font-size: 0.84rem; margin-top: 4px; font-weight: 500;
+  }
+
+
+  /* CONSENT BOX */
+  .consent-box {
+    padding: 0;
+    margin-bottom: 24px;
+  }
+  .consent-title {
+    font-size: 0.88rem; font-weight: 800; color: var(--text-dark);
+    margin-bottom: 8px; letter-spacing: 0;
+  }
+  .consent-body { font-size: 0.86rem; color: var(--text-mid); margin-bottom: 8px; }
+  .consent-list {
+    font-size: 0.86rem; color: var(--text-mid);
+    padding-left: 18px; margin-bottom: 14px; line-height: 1.7;
+  }
+  .consent-check-label {
+    display: flex; align-items: flex-start; gap: 10px;
+    font-size: 0.88rem; color: var(--text-dark); font-weight: 500;
+    cursor: pointer; line-height: 1.5;
+  }
+  .consent-check-label input[type="checkbox"] {
+    width: 16px; height: 16px; flex-shrink: 0; margin-top: 2px;
+    accent-color: var(--cegis-blue); cursor: pointer;
+  }
+
+
+
+  /* DPDP PRIVACY NOTICE (welcome screen + report) */
+  .privacy-notice {
+    font-size: 0.82rem; color: var(--text-mid); line-height: 1.65;
+    border: 1px solid #dfe3e6; padding: 12px 16px; margin: 10px 0 14px;
+    background: #fafbfc;
+  }
+  .privacy-notice summary { cursor: pointer; font-weight: 700; color: var(--cegis-blue); }
+  .privacy-notice h4 { font-size: 0.8rem; color: var(--text-dark); margin: 12px 0 4px; }
+  .privacy-notice ul { padding-left: 18px; margin: 4px 0; }
+  .consent-check-label + .consent-check-label { margin-top: 10px; }
+
+  /* CAROUSEL DOTS */
+  .carousel-dots {
+    display: flex; flex-wrap: wrap; gap: 5px;
+    margin-top: 18px; justify-content: center;
+  }
+  .cdot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #d8d8d8; flex-shrink: 0; transition: all 0.2s;
+  }
+  .cdot-done    { background: var(--green-light); }
+  .cdot-current { background: var(--cegis-blue); transform: scale(1.35); }
+
+  /* Question counter badge */
+  .q-counter {
+    font-size: 0.7rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.07em; color: var(--text-mid);
+    background: var(--bg-grey); padding: 2px 10px; border-radius: 4px;
+  }
+
+
+  /* FOOTER */
+  .site-footer {
+    flex-shrink: 0;
+    background: var(--white);
+    border-top: 2px solid var(--bg-grey);
+    text-align: center;
+    padding: 8px 20px;
+    font-size: 0.72rem;
+    color: var(--text-mid);
+    z-index: 100;
+  }
+  .site-footer a { color: var(--cegis-blue); text-decoration: none; font-weight: 600; }
+  .site-footer a:hover { text-decoration: underline; }
+  .no-pdf .site-footer { display: block; }
+  body.exporting .site-footer { display: none; }
+
+
+  /* STANDARDISED CAROUSEL CARD */
+  .question-card-carousel {
+    background: var(--white);
+    border-radius: 0;
+    padding: 28px 28px 22px;
+    box-shadow: none;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Fixed-height question area so UI stays stable across questions */
+  .q-text-fixed {
+    font-size: 1.15rem;
+    font-weight: 600;
+    color: var(--text-dark);
+    line-height: 1.65;
+    min-height: 4.5rem;
+    max-height: 7rem;
+    overflow: hidden;
+    margin-bottom: 18px;
+  }
+
+  /* Options area: the 5 options always get the same space */
+  .response-options-fixed {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    /* min-height (not height): keeps the steady desktop look, but the box can
+       now GROW when option text wraps onto more lines (e.g. on phones).
+       A fixed height here was squashing the options so they overlapped. */
+    min-height: 340px;   /* five options (there is no skip option any more) */
+    overflow: visible;
+  }
+
+  .response-options-fixed input[type="radio"] { display: none; }
+
+  .response-options-fixed .response-label {
+    font-size: 0.96rem;
+    padding: 12px 15px;
+    line-height: 1.5;
+    flex: 1 0 auto;      /* share spare space equally, but never shrink smaller than the text */
+    align-items: center;
+  }
+
+  /* Keep selected state visible even after auto-advance delay */
+  .response-options-fixed input[type="radio"]:checked + .response-label {
+    border-color: var(--cegis-blue) !important;
+    background: rgba(1,103,150,0.08) !important;
+    color: var(--text-dark) !important;
+    font-weight: 500 !important;
+  }
+  .response-options-fixed input[type="radio"]:checked + .response-label .radio-circle {
+    border-color: var(--cegis-blue) !important;
+    background: var(--cegis-blue) !important;
+  }
+  .response-options-fixed input[type="radio"]:checked + .response-label .radio-dot {
+    opacity: 1 !important;
+  }
+
+
+  /* CAROUSEL FADE ANIMATION */
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  .carousel-fade-in {
+    animation: fadeIn 0.28s ease forwards;
+  }
+
+
+  
+
+
+
+
+  /* ================================================================
+     SURVEY SCREEN: ONLY THE QUESTION AREA SCROLLS
+     When the survey is open, JS adds the class "survey-mode" to <body>.
+     Then:
+       - the page is locked to the window height (no whole-page scroll),
+       - the header, left sidebar and Prev/Next buttons stay put,
+       - only #questions-container (question + context + options) scrolls.
+     Other screens (welcome, profile, results) are NOT affected.
+  ================================================================ */
+  body.survey-mode {
+    height: 100vh;      /* fallback for older browsers */
+    height: 100dvh;     /* "dynamic" height: correct on mobile when the address bar shows/hides */
+    overflow: hidden;   /* stop the whole page from scrolling */
+  }
+  body.survey-mode #screen-survey {
+    min-height: 0;      /* lets this flex child shrink to fit the window instead of growing */
+    overflow: hidden;
+  }
+  body.survey-mode .survey-main {
+    min-height: 0;
+    overflow: hidden;   /* the right panel itself no longer scrolls... */
+  }
+  body.survey-mode .survey-questions-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;   /* ...only the question area inside it does */
+    scrollbar-gutter: stable;   /* reserves scrollbar space so text doesn't jump */
+  }
+  /* Prev/Next, dots and warning stay fixed under the scrolling area */
+  body.survey-mode .section-nav,
+  body.survey-mode #dots-container,
+  body.survey-mode #warning-banner { flex-shrink: 0; }
+
+  /* PHONES / SMALL TABLETS */
+  @media (max-width: 767px) {
+    /* No fixed minimum: let the five options take only the space they need */
+    .response-options-fixed { min-height: 0; }
+    /* Section names sit side by side in one swipeable row, instead of
+       stacking vertically and eating into the question area */
+    #sidebar-items { display: flex; gap: 6px; }
+  }
+
+  /* ================================================================
+     GENERAL FIXES (all screen sizes)
+  ================================================================ */
+  /* Privacy notice paragraphs were picking up the bigger welcome-page text
+     size; make them match the notice's lists */
+  .privacy-notice p { font-size: inherit; line-height: inherit; color: inherit; margin: 6px 0; }
+
+  /* Long questions were cut off after ~3 lines. The question area scrolls
+     now, so show the full question */
+  body.survey-mode .q-text-fixed { max-height: none; overflow: visible; }
+
+
+  /* ================================================================
+     PHONE LAYOUT (screens up to 767px wide): everything in ONE column
+     Placed last so it overrides the earlier mobile rules.
+  ================================================================ */
+  @media (max-width: 767px) {
+
+    /* ---------- WELCOME ---------- */
+    /* Questions / functions / focus areas sit in one even row instead of 2 + 1 */
+    .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .stat-card { min-width: 0; padding: 10px 6px; }
+    .privacy-notice { padding: 10px 12px; }
+    #btn-begin { width: 100%; }
+
+    /* ---------- PROFILE ---------- */
+    /* Buttons full width, "Proceed" on top, "Back" underneath */
+    .profile-actions { flex-direction: column-reverse; align-items: stretch !important; }
+    .profile-actions .btn { width: 100%; text-align: center; }
+
+    /* ---------- SURVEY ---------- */
+    /* Top strip = two lines: section tabs (swipe sideways), then progress */
+    .survey-sidebar {
+      flex-direction: column; align-items: stretch;
+      padding: 8px 12px 8px; gap: 8px; overflow: hidden;
+    }
+    #sidebar-items { overflow-x: auto; scrollbar-width: none; }   /* tabs scroll, not the page */
+    #sidebar-items::-webkit-scrollbar { display: none; }
+    .sidebar-footer {
+      margin: 0; padding: 0; border: none;
+      display: flex; align-items: center; gap: 10px;
+    }
+    .sidebar-pct-card { margin: 0; padding: 3px 8px; flex-shrink: 0; }
+    .sidebar-pct-num  { font-size: 1rem; }
+    .sidebar-pct-sym  { font-size: 0.65rem; }
+    .sidebar-progress-label { display: block; margin: 0; white-space: nowrap; font-size: 0.7rem; }
+    .sidebar-progress-track { display: block; flex: 1; margin: 0; }
+
+    /* Less empty space around the question so more of it fits */
+    .survey-questions-wrap  { padding: 12px 12px 8px; }
+    .question-card-carousel { padding: 6px 4px 8px; }
+    .q-text-fixed { min-height: 0; margin-bottom: 14px; }
+
+    /* Previous / Next share the width */
+    .section-nav { gap: 10px; }
+    .section-nav .btn { flex: 1; text-align: center; }
+
+  }
+
+  /* ================================================================
+     NEW IN v0.3 (50-question tool)
+  ================================================================ */
+  /* Results screen: buttons under the report */
+  .results-actions { display: flex; justify-content: center; gap: 12px; margin-top: 18px; flex-wrap: wrap; }
+  @media (max-width: 767px) { .results-actions .btn { width: 100%; } }
+  /* "Saving..." / error box shown while the responses are being submitted */
+  .submit-status { margin: 8px 32px 4px; padding: 9px 14px; border-radius: 7px; font-size: 0.85rem; display: none; }
+  .submit-status.saving { display: block; background: #e8f2f7; color: var(--cegis-blue); }
+  .submit-status.error  { display: block; background: #fdecea; color: var(--red-dark); border: 1px solid #f5c6c6; }
+  @media (max-width: 767px) { .submit-status { margin: 6px 16px 2px; } }
+  /* Disabled buttons look disabled */
+  .btn[disabled] { opacity: 0.5; cursor: not-allowed; }
+
+</style>
+</head>
+<body>
+
+<!-- HEADER -->
+<header class="header">
+  <img src="cegis_logo.png" alt="CEGIS" onerror="this.style.display='none'">
+  <div class="header-text">
+    <h1>Personnel Management Diagnostic Tool</h1>
+    <p>Centre for Effective Governance of Indian States</p>
+  </div>
+</header>
+
+<!-- SCREEN: LOADING (shown until the survey link has been checked) -->
+<div id="screen-loading" class="screen active">
+  <div class="scroll-body">
+    <div class="content">
+      <div class="welcome-hero" style="text-align:center;padding:60px 40px;">
+        <p style="color:var(--text-mid);">Loading the survey…</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- SCREEN 1: WELCOME -->
+<div id="screen-welcome" class="screen">
+  <div class="scroll-body">
+    <div class="content">
+      <div class="welcome-hero">
+        <p style="margin-bottom:14px;">You are invited to participate in the Personnel Management Diagnostic Tool (PMDT) self-assessment. This tool provides a snapshot of personnel management maturity across four key functions - Staffing, Recruitment, Learning &amp; Development, and Performance Management.</p>
+        <p style="margin-bottom:20px;">The objective is to identify strengths and areas of development to support more effective personnel management practices within your department.</p>
+
+        <p style="margin-bottom:20px;">
+Please go through the <a href="https://docs.google.com/document/d/1GwaL7zuG2jss2037lYfkseWBRbZIBLDAexFggY32r0I/edit?usp=sharing"
+             target="_blank" rel="noopener noreferrer"
+             style="color:var(--cegis-blue); font-weight:600; text-decoration:underline;">linked</a> document detailing out the tool.
+        </p>
+
+        <!-- Numbers are filled in by fillWelcome() for this survey's functions -->
+        <div class="stats-row">
+          <div class="stat-card"><div class="num" id="stat-questions">–</div><div class="lbl">Questions</div></div>
+          <div class="stat-card"><div class="num" id="stat-functions">–</div><div class="lbl">PM Functions</div></div>
+          <div class="stat-card"><div class="num">4</div><div class="lbl">Focus Areas</div></div>
+        </div>
+
+        <div class="fn-pills" id="fn-pills"></div>
+
+        <!-- Consent section (DPDP Act, 2023) -->
+        <div class="consent-box">
+          <p class="consent-title">Privacy notice and consent</p>
+          <p class="consent-body">
+            Before you begin, please read how your personal data will be used. Participation is voluntary.
+            Nothing is saved until you submit at the end of the survey, so you can stop at any time before then.
+          </p>
+          <!-- Collapsible full notice; filled in by buildPrivacyNotice() -->
+          <details class="privacy-notice" open>
+            <summary>Read the full privacy notice</summary>
+            <div id="privacy-notice-welcome"></div>
+          </details>
+          <!-- Two separate consents: DPDP consent must be specific to each purpose -->
+          <label class="consent-check-label">
+            <input type="checkbox" id="consent-processing" onchange="toggleBeginBtn()">
+            <span>I consent to my personal data (name, designation, official phone and email, years of service) and my responses being processed to generate my individual self-assessment report.</span>
+          </label>
+          <label class="consent-check-label">
+            <input type="checkbox" id="consent-sharing" onchange="toggleBeginBtn()">
+            <span>I consent to my details and responses being shared with the administrator of this survey for the department-level personnel management diagnostic.</span>
+          </label>
+        </div>
+
+        <button class="btn btn-primary btn-lg" id="btn-begin" onclick="recordConsent(); showScreen('screen-profile')" disabled
+          style="opacity:0.45; cursor:not-allowed;">Begin Survey &rarr;</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- SCREEN 2: PROFILE -->
+<div id="screen-profile" class="screen">
+  <div class="scroll-body">
+    <div class="content">
+      <div class="welcome-hero">
+        <h2 style="font-size:1.4rem; font-weight:800; color:var(--cegis-blue); margin-bottom:6px;">Your details</h2>
+        <p style="font-size:0.86rem; color:var(--text-mid); margin-bottom:24px;">Please fill in your information before beginning the survey. All fields are required.</p>
+
+        <div class="profile-form">
+          <!-- Row 1: Name and Position -->
+          <div class="form-row two-col">
+            <div class="form-group">
+              <label class="form-label" for="pf-name">Full Name</label>
+              <input class="form-input" id="pf-name" type="text" placeholder="e.g. Shubnit Mehra" maxlength="100" oninput="checkProfileComplete()">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="pf-position">Position / Designation</label>
+              <input class="form-input" id="pf-position" type="text" placeholder="e.g. Deputy Secretary" maxlength="100" oninput="checkProfileComplete()">
+            </div>
+          </div>
+          <!-- Row 2: Years -->
+          <div class="form-row two-col">
+            <div class="form-group">
+              <label class="form-label" for="pf-yrs-pos">Years in Current Position</label>
+              <input class="form-input" id="pf-yrs-pos" type="number" min="0" max="30" step="1" placeholder="e.g. 3" oninput="checkProfileComplete()">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="pf-yrs-svc">Total Years in Service</label>
+              <input class="form-input" id="pf-yrs-svc" type="number" min="0" max="50" step="1" placeholder="e.g. 18" oninput="checkProfileComplete()">
+            </div>
+          </div>
+          <!-- Row 3: Phone and Email -->
+          <div class="form-row two-col">
+            <div class="form-group">
+              <label class="form-label" for="pf-phone">Official Phone Number</label>
+              <!-- Only digits allowed; maxlength 10 enforces Indian phone format -->
+              <input class="form-input" id="pf-phone" type="tel" placeholder="e.g. 9876543210" maxlength="10" inputmode="numeric" oninput="this.value=this.value.replace(/[^0-9]/g,''); checkProfileComplete()">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="pf-email">Official Email Address</label>
+              <input class="form-input" id="pf-email" type="email" placeholder="e.g. shubnit@gov.in" maxlength="150" oninput="checkProfileComplete()">
+            </div>
+          </div>
+        </div>
+
+        <div class="profile-error" id="profile-error" style="display:none;"></div>
+
+        <div class="profile-actions" style="display:flex; gap:12px; margin-top:28px; flex-wrap:wrap; align-items:center;">
+          <button class="btn btn-secondary" onclick="showScreen('screen-welcome')">← Back</button>
+          <button class="btn btn-primary btn-lg" id="btn-proceed" onclick="proceedClicked()" style="opacity:0.45; cursor:not-allowed;">Proceed to Survey →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- SCREEN 3: SURVEY -->
+<div id="screen-survey" class="screen">
+  <div class="survey-sidebar">
+    <div id="sidebar-items"></div>
+    <div class="sidebar-footer">
+      <div class="sidebar-pct-card">
+        <div class="sidebar-pct-num"><span id="sb-prog-num">0</span><span class="sidebar-pct-sym">%</span></div>
+      </div>
+      <div class="sidebar-progress-label" id="sb-prog-label">0 answered</div>
+      <div class="sidebar-progress-track">
+        <div class="sidebar-progress-fill" id="sb-prog-fill" style="width:0%"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="survey-main" id="survey-main">
+    <div class="survey-questions-wrap" id="questions-container"></div>
+    <div class="warning-banner" id="warning-banner" style="margin:8px 32px 4px;"></div>
+    <div class="submit-status" id="submit-status"></div>
+    <div class="carousel-dots" id="dots-container" style="padding:4px 32px 4px;"></div>
+    <div class="section-nav">
+      <button class="btn btn-secondary" id="btn-prev-q" onclick="prevQuestion()">← Previous</button>
+      <button class="btn btn-primary"   id="btn-next-q" onclick="nextQuestion()">Next →</button>
+    </div>
+  </div>
+</div>
+
+<!-- SCREEN 4: RESULTS (the one-page report is drawn into #report-area) -->
+<div id="screen-results" class="screen">
+  <div class="scroll-body">
+    <div class="content">
+      <div id="report-area"></div>
+      <div class="results-actions">
+        <button class="btn btn-primary" onclick="downloadPDF()" id="btn-pdf">⬇ Download PDF</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- SCREEN: NO INSTANCE -->
+<div id="screen-no-instance" class="screen">
+  <div class="scroll-body">
+    <div class="content">
+      <div class="welcome-hero" style="text-align:center;padding:60px 40px;">
+        <p style="font-size:1.1rem;font-weight:700;color:var(--text-dark);margin-bottom:12px;">Survey Not Found</p>
+        <p style="color:var(--text-mid);font-size:0.9rem;">This survey link is invalid or has expired. Please contact your administrator.</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- SCREEN: CLOSED -->
+<div id="screen-closed" class="screen">
+  <div class="scroll-body">
+    <div class="content">
+      <div class="welcome-hero" style="text-align:center;padding:60px 40px;">
+        <p style="font-size:1.1rem;font-weight:700;color:var(--text-dark);margin-bottom:12px;">Survey Closed</p>
+        <p style="color:var(--text-mid);font-size:0.9rem;">This survey instance has been closed by the administrator. Please contact them if you believe this is an error.</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ================================================================
+   SUPABASE CONFIG
+   Find these at: Supabase Dashboard -> Project Settings -> API
+   (the "anon" key is public by design; the database rules protect the data)
+================================================================ */
+const SUPABASE_URL = 'https://vcziwbqqzunbdaxtgxyj.supabase.co';
+const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZjeml3YnFxenVuYmRheHRneHlqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzU1Nzc3MDIsImV4cCI6MjA5MTE1MzcwMn0.rH0E3oKFv1C5q5IVejp9Uany1ojfRjzdSwJdQ3S4miY';
+
+/* ================================================================
+   PRIVACY NOTICE SETTINGS (DPDP Act, 2023): EDIT BEFORE GOING LIVE
+   These values are shown to respondents and printed in their report.
+   Get them confirmed by whoever handles legal/compliance at CEGIS.
+================================================================ */
+const PRIVACY = {
+  noticeVersion:  'v1.0 (October 2026)',     // change this whenever the notice text changes
+  fiduciary:      'CEGIS Foundation',        // organisation responsible for the data (Data Fiduciary)
+  contactEmail:   'REPLACE-ME@cegis.org',    // grievance / privacy contact; MUST be a real, monitored inbox
+  retention:      '12 months from the date the survey is closed', // how long responses are kept
+  storageNote:    'Data is stored with our cloud database provider (Supabase), encrypted in transit and at rest. It may be processed on servers outside India where permitted under Section 16 of the Act.'
+};
+
+/* Text of the "preliminary report" box on the participant's report */
+const INDIVIDUAL_DISCLAIMER =
+  'This is a preliminary report generated solely from the responses submitted by the individual ' +
+  'named above. It reflects the respondent\'s own self-assessment at the time of completion and has ' +
+  'not been independently verified, validated or moderated. The report does not constitute an ' +
+  'official evaluation, audit or rating of the department, its officials or its performance, and ' +
+  'should not be relied upon, cited or construed as such. It is intended only to support reflection ' +
+  'and further discussion, and should be read alongside other relevant evidence before any ' +
+  'conclusions are drawn. A detailed report based on the responses of all participants of this ' +
+  'survey will be prepared later.';
+
+
+/* ================================================================
+   STATE (everything the page remembers while it is open)
+================================================================ */
+var instanceId     = null;   // from the link: survey.html?instance=<id>
+var instanceData   = null;   // { id, name, functions, status, org_label }
+var activeFns      = [];     // the PM functions in this survey, in order
+var currentSection = 0;      // which function we are on (index into activeFns)
+var currentQ       = 0;      // which question within that function
+var answers        = {};     // { questionId: score 1..5 }
+var profile        = {};     // filled by submitProfile()
+var consentRecord  = { given: false, at: null };
+var submittedAt    = null;   // set once the responses are saved
+var submitting     = false;  // true while saving (stops double clicks)
+
+
+/* ================================================================
+   TALKING TO SUPABASE
+   Both calls are "RPC" calls: they run a function inside the database.
+================================================================ */
+async function callRpc(fnName, body) {
+  var r = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + fnName, {
+    method: 'POST',
+    headers: {
+      'Content-Type':  'application/json',
+      'apikey':        SUPABASE_KEY,
+      'Authorization': 'Bearer ' + SUPABASE_KEY
+    },
+    body: JSON.stringify(body)
+  });
+  var text = await r.text();
+  var data = text ? JSON.parse(text) : null;
+  if (!r.ok) {
+    /* The database's error messages start with a code like "PMDT_CLOSED: ...".
+       Keep only the human-readable part after the colon. */
+    var msg = (data && data.message) ? data.message : ('Error ' + r.status);
+    var err = new Error(msg.replace(/^PMDT_[A-Z_]+:\s*/, ''));
+    err.code = (msg.match(/^(PMDT_[A-Z_]+)/) || [])[1] || '';
+    throw err;
+  }
+  return data;
+}
+
+/* LOAD THE SURVEY named in the link */
+async function loadInstance() {
+  var id = new URLSearchParams(window.location.search).get('instance');
+  /* a valid id looks like 8-4-4-4-12 hex characters */
+  if (!id || !/^[0-9a-f-]{36}$/i.test(id)) { showScreen('screen-no-instance'); return; }
+  instanceId = id;
+  try {
+    instanceData = await callRpc('pmdt_get_survey', { p_id: id });
+    if (!instanceData)                     { showScreen('screen-no-instance'); return; }
+    if (instanceData.status !== 'active')  { showScreen('screen-closed'); return; }
+    activeFns = PMDT.orderFunctions(instanceData.functions);
+    fillWelcome();
+    document.getElementById('privacy-notice-welcome').innerHTML = buildPrivacyNotice();
+    showScreen('screen-welcome');
+  } catch (e) {
+    console.error(e);
+    showScreen('screen-no-instance');
+  }
+}
+
+/* SAVE THE COMPLETED SURVEY (returns true if saved) */
+async function submitToSupabase() {
+  await callRpc('pmdt_submit_response', {
+    p_instance_id:     instanceId,
+    p_name:            profile.name,
+    p_position:        profile.position,
+    p_phone:           profile.phone,
+    p_email:           profile.email,
+    p_yrs_pos:         profile.yrsPos,
+    p_yrs_svc:         profile.yrsSvc,
+    p_answers:         answers,                 /* { "1": 3, "2": 5, ... } */
+    p_consent_at:      consentRecord.at,
+    p_consent_version: PRIVACY.noticeVersion
+  });
+  return true;
+}
+
+
+/* ================================================================
+   WELCOME SCREEN
+================================================================ */
+/* Show the number of questions and the function pills for THIS survey */
+function fillWelcome() {
+  document.getElementById('stat-questions').textContent = PMDT.questionsFor(activeFns).length;
+  document.getElementById('stat-functions').textContent = activeFns.length;
+  var pillClass = { 'Staffing': 'pill-staffing', 'Recruitment': 'pill-recruitment',
+                    'Learning and Development': 'pill-ld', 'Performance Management': 'pill-pm' };
+  document.getElementById('fn-pills').innerHTML = activeFns.map(function (fn) {
+    return '<span class="fn-pill ' + pillClass[fn] + '">' + PMDT.esc(fn.replace(' and ', ' & ')) +
+           ' · ' + PMDT.questionsFor([fn]).length + ' Qs</span>';
+  }).join('');
+}
+
+/* CONSENT GATE: both boxes must be ticked */
+function toggleBeginBtn() {
+  var checked = document.getElementById('consent-processing').checked &&
+                document.getElementById('consent-sharing').checked;
+  var btn = document.getElementById('btn-begin');
+  btn.disabled = !checked;
+  btn.style.opacity = checked ? '1' : '0.45';
+  btn.style.cursor  = checked ? 'pointer' : 'not-allowed';
+}
+
+/* RECORD CONSENT: called by the Begin button */
+function recordConsent() {
+  consentRecord.given = true;
+  consentRecord.at    = new Date().toISOString();   /* saved with the response */
+}
+
+/* BUILD PRIVACY NOTICE
+   Returns the notice as HTML. Used on the welcome screen AND in the report,
+   so the respondent's PDF contains exactly what they agreed to.
+   Structure follows the DPDP Act, 2023: notice (s.5), consent and withdrawal (s.6),
+   retention and security (s.8), rights of the Data Principal (s.11-14). */
+function buildPrivacyNotice() {
+  var esc = PMDT.esc;
+  /* Name the organisation that invited the respondent, if the instance has one */
+  var inviter = instanceData ? (instanceData.org_label || '') : '';
+  var runBy = inviter
+    ? 'This survey has been set up by <strong>' + esc(inviter) + '</strong> using the PMDT platform operated by ' + esc(PRIVACY.fiduciary) + '.'
+    : 'This survey is run on the PMDT platform operated by ' + esc(PRIVACY.fiduciary) + '.';
+
+  return '' +
+    '<p>' + runBy + ' This notice is issued under the Digital Personal Data Protection Act, 2023. ' +
+      esc(PRIVACY.fiduciary) + ' is the Data Fiduciary for the data collected here.</p>' +
+
+    '<h4>1. What we collect</h4>' +
+    '<ul><li>Your name, position/designation, official phone number and official email address.</li>' +
+    '<li>Years in current position and total years in service.</li>' +
+    '<li>Your answers to the self-assessment questions.</li></ul>' +
+
+    '<h4>2. Why we collect it</h4>' +
+    '<ul><li>To generate your individual self-assessment report.</li>' +
+    '<li>To share your details and responses with the administrator of this survey, for the department-level personnel management diagnostic.</li></ul>' +
+    '<p>Your data will not be used for any other purpose, sold, or shared with anyone else unless required by law.</p>' +
+
+    '<h4>3. How long we keep it and how it is protected</h4>' +
+    '<p>Your data is kept for ' + esc(PRIVACY.retention) + ', or until you withdraw consent, after which it is erased unless the law requires us to keep it. ' +
+      esc(PRIVACY.storageNote) + ' Access is limited to the survey administrator and authorised CEGIS staff. ' +
+      'If a personal data breach occurs, we will inform you and the Data Protection Board of India as required by law.</p>' +
+
+    '<h4>4. Your rights</h4>' +
+    '<ul><li><strong>Withdraw consent</strong> at any time, as easily as you gave it. Withdrawal does not affect processing already done before it.</li>' +
+    '<li><strong>Access</strong> a summary of your personal data and how it has been used.</li>' +
+    '<li><strong>Correct, complete, update or erase</strong> your personal data.</li>' +
+    '<li><strong>Nominate</strong> another person to exercise these rights in case of death or incapacity.</li>' +
+    '<li><strong>Grievance redressal:</strong> write to <strong>' + esc(PRIVACY.contactEmail) + '</strong>. ' +
+      'If you are not satisfied with our response, you may complain to the Data Protection Board of India.</li></ul>' +
+
+    '<p style="margin-top:8px;">To use any of these rights, email ' + esc(PRIVACY.contactEmail) +
+      ' with your name, the survey name and your request. Notice version: ' + esc(PRIVACY.noticeVersion) + '.</p>';
+}
+
+
+/* ================================================================
+   PROFILE SCREEN
+================================================================ */
+var profileReady = false;
+
+/* Enable "Proceed" only when all six fields have something in them */
+function checkProfileComplete() {
+  var requiredIds = ['pf-name','pf-position','pf-yrs-pos','pf-yrs-svc','pf-phone','pf-email'];
+  profileReady = requiredIds.every(function (id) {
+    var el = document.getElementById(id);
+    return el && el.value.trim() !== '';
+  });
+  var btn = document.getElementById('btn-proceed');
+  if (!btn) return;
+  btn.style.opacity = profileReady ? '1' : '0.45';
+  btn.style.cursor  = profileReady ? 'pointer' : 'not-allowed';
+  btn.disabled      = !profileReady;
+}
+
+function proceedClicked() {
+  if (profileReady) { submitProfile(); }
+}
+
+/* VALIDATE & SAVE PROFILE */
+function submitProfile() {
+  var ids = ['pf-name','pf-position','pf-yrs-pos','pf-yrs-svc','pf-phone','pf-email'];
+  var fieldErrors = [];
+
+  /* Clear previous red borders */
+  ids.forEach(function (id) { document.getElementById(id).classList.remove('error'); });
+  document.getElementById('profile-error').style.display = 'none';
+
+  /* Remove < and > from typed text (extra safety; text is also escaped when shown) */
+  function clean(str) { return str.replace(/[<>]/g, '').trim(); }
+
+  /* Phone: exactly 10 digits */
+  var phoneEl  = document.getElementById('pf-phone');
+  var phoneVal = phoneEl.value.replace(/[^0-9]/g, '');
+  if (phoneVal.length !== 10) {
+    phoneEl.classList.add('error');
+    fieldErrors.push('Official phone number must be exactly 10 digits.');
+  }
+
+  /* Email: simple shape check (something@something.something) */
+  var emailEl = document.getElementById('pf-email');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailEl.value.trim())) {
+    emailEl.classList.add('error');
+    fieldErrors.push('Please enter a valid official email address.');
+  }
+
+  /* Years: whole numbers only */
+  var yrsSvcEl  = document.getElementById('pf-yrs-svc');
+  var yrsPosEl  = document.getElementById('pf-yrs-pos');
+  var yrsSvcVal = Number(yrsSvcEl.value);
+  var yrsPosVal = Number(yrsPosEl.value);
+  if (!Number.isInteger(yrsSvcVal) || yrsSvcVal < 0 || yrsSvcVal > 50) {
+    yrsSvcEl.classList.add('error');
+    fieldErrors.push('Total years in service must be a whole number from 0 to 50.');
+  }
+  if (!Number.isInteger(yrsPosVal) || yrsPosVal < 0 || yrsPosVal > 30) {
+    yrsPosEl.classList.add('error');
+    fieldErrors.push('Years in current position must be a whole number from 0 to 30.');
+  }
+  if (Number.isInteger(yrsPosVal) && Number.isInteger(yrsSvcVal) && yrsPosVal > yrsSvcVal) {
+    yrsPosEl.classList.add('error');
+    yrsSvcEl.classList.add('error');
+    fieldErrors.push('Years in current position cannot be greater than total years in service.');
+  }
+
+  /* Name / position must not be empty after cleaning */
+  if (!clean(document.getElementById('pf-name').value))     { document.getElementById('pf-name').classList.add('error');     fieldErrors.push('Please enter your name.'); }
+  if (!clean(document.getElementById('pf-position').value)) { document.getElementById('pf-position').classList.add('error'); fieldErrors.push('Please enter your position.'); }
+
+  if (fieldErrors.length > 0) {
+    var err = document.getElementById('profile-error');
+    err.innerHTML = fieldErrors.map(PMDT.esc).join('<br>');
+    err.style.display = 'block';
+    return;
+  }
+
+  /* Save the cleaned values */
+  profile.name     = clean(document.getElementById('pf-name').value);
+  profile.position = clean(document.getElementById('pf-position').value);
+  profile.yrsPos   = yrsPosVal;
+  profile.yrsSvc   = yrsSvcVal;
+  profile.phone    = phoneVal;
+  profile.email    = emailEl.value.trim();
+
+  startSurvey();
+}
+
+
+/* ================================================================
+   SURVEY SCREEN
+================================================================ */
+/* Questions of one function */
+function getQs(fn) { return PMDT.questionsFor([fn]); }
+
+/* Switch screens. The survey screen locks the page so only the question area scrolls. */
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(function (s) { s.classList.remove('active'); });
+  document.getElementById(id).classList.add('active');
+  document.body.classList.toggle('survey-mode', id === 'screen-survey');
+}
+
+function startSurvey() {
+  currentSection = 0;
+  currentQ = 0;
+  buildSidebar();
+  renderSection();
+  showScreen('screen-survey');
+}
+
+/* LEFT SIDEBAR: one item per function */
+function buildSidebar() {
+  var c = document.getElementById('sidebar-items');
+  c.innerHTML = '';
+  activeFns.forEach(function (fn, i) {
+    var div = document.createElement('div');
+    div.className = 'sidebar-item' + (i === currentSection ? ' active' : '');
+    div.id = 'si-' + i;
+    div.innerHTML = '<span class="si-name">' + PMDT.esc(fn) + '</span>' +
+                    '<span class="si-count">' + getQs(fn).length + ' questions</span>';
+    div.onclick = function () { goToSection(i); };
+    c.appendChild(div);
+  });
+}
+
+function goToSection(idx) {
+  currentSection = idx;
+  renderSection();
+  document.getElementById('questions-container').scrollTop = 0;
+}
+
+/* Update progress (%), and mark finished functions green */
+function updateSidebar() {
+  activeFns.forEach(function (fn, i) {
+    var el = document.getElementById('si-' + i);
+    if (!el) return;
+    el.className = 'sidebar-item';
+    if (i === currentSection) el.classList.add('active');
+    if (getQs(fn).every(function (q) { return answers[q.id] !== undefined; })) el.classList.add('completed');
+  });
+  var total    = PMDT.questionsFor(activeFns).length;
+  var answered = Object.keys(answers).length;
+  var pct      = total ? Math.round(answered / total * 100) : 0;
+  document.getElementById('sb-prog-label').textContent = answered + ' of ' + total + ' answered';
+  document.getElementById('sb-prog-num').textContent   = pct;
+  document.getElementById('sb-prog-fill').style.width  = pct + '%';
+}
+
+function renderSection() {
+  currentQ = 0;
+  renderQuestion();
+}
+
+/* Is the current question the very last one of the survey? */
+function isLastQuestion() {
+  return currentSection === activeFns.length - 1 &&
+         currentQ === getQs(activeFns[currentSection]).length - 1;
+}
+
+/* DRAW ONE QUESTION with its 5 options (no skip option in this version) */
+function renderQuestion() {
+  var qs = getQs(activeFns[currentSection]);
+  var q  = qs[currentQ];
+  var esc = PMDT.esc;
+
+  var html = '<div class="question-card-carousel" id="qcard-' + q.id + '">';
+  html += '<div class="q-meta"><span class="q-counter">' + esc(q.fn) + ' · Question ' + (currentQ + 1) + ' of ' + qs.length + '</span></div>';
+  html += '<div class="q-text-fixed">' + esc(q.q) + '</div>';
+  html += '<div class="response-options-fixed">';
+
+  /* options[0] scores 1 ... options[4] scores 5 */
+  q.options.forEach(function (text, i) {
+    var score   = i + 1;
+    var rid     = 'q' + q.id + '_s' + score;
+    var checked = answers[q.id] === score ? 'checked' : '';
+    html += '<input type="radio" name="q' + q.id + '" id="' + rid + '" value="' + score + '" ' + checked +
+            ' onchange="recordAnswer(' + q.id + ',' + score + ')">' +
+            '<label class="response-label" for="' + rid + '">' +
+              '<span class="radio-circle"><span class="radio-dot"></span></span>' +
+              '<span>' + esc(text) + '</span>' +
+            '</label>';
+  });
+  html += '</div></div>';
+
+  /* fade out, swap the question, fade in */
+  var qc = document.getElementById('questions-container');
+  qc.style.transition = 'opacity 0.18s ease';
+  qc.style.opacity = '0';
+  setTimeout(function () {
+    qc.innerHTML = html;
+    qc.style.opacity = '1';
+    qc.classList.add('carousel-fade-in');
+    setTimeout(function () { qc.classList.remove('carousel-fade-in'); }, 300);
+  }, 180);
+  qc.scrollTop = 0;
+
+  updateDots(qs);
+  updateSidebar();
+  hideMessages();
+
+  /* Previous is hidden on the first question; Next becomes Submit on the last */
+  var isFirst = (currentSection === 0 && currentQ === 0);
+  document.getElementById('btn-prev-q').style.visibility = isFirst ? 'hidden' : 'visible';
+  var btnN = document.getElementById('btn-next-q');
+  btnN.textContent = isLastQuestion() ? 'Submit & View Results' : 'Next →';
+}
+
+/* SAVE AN ANSWER, then move on automatically
+   (except on the last question: there the person clicks Submit) */
+function recordAnswer(qid, score) {
+  answers[qid] = score;
+  updateSidebar();
+  updateDots(getQs(activeFns[currentSection]));
+  hideMessages();
+  if (!isLastQuestion()) {
+    setTimeout(function () { nextQuestion(); }, 380);
+  }
+}
+
+function hideMessages() {
+  document.getElementById('warning-banner').style.display = 'none';
+  var st = document.getElementById('submit-status');
+  st.className = 'submit-status';
+  st.textContent = '';
+}
+
+function showWarning(text) {
+  var w = document.getElementById('warning-banner');
+  w.textContent = text;
+  w.style.display = 'block';
+}
+
+/* NEXT: must answer first; on the last question this submits */
+function nextQuestion() {
+  if (submitting) return;
+  var qs = getQs(activeFns[currentSection]);
+  if (answers[qs[currentQ].id] === undefined) {
+    showWarning('Please select an answer before moving on.');
+    return;
+  }
+  if (currentQ < qs.length - 1) {
+    currentQ++;
+    renderQuestion();
+  } else if (currentSection < activeFns.length - 1) {
+    currentSection++;
+    renderSection();
+  } else {
+    submitAndShowResults();
+  }
+}
+
+function prevQuestion() {
+  if (submitting) return;
+  if (currentQ > 0) {
+    currentQ--;
+  } else if (currentSection > 0) {
+    currentSection--;
+    currentQ = getQs(activeFns[currentSection]).length - 1;
+  }
+  renderQuestion();
+}
+
+/* Dots under the question: green = answered, blue = current */
+function updateDots(qs) {
+  document.getElementById('dots-container').innerHTML = qs.map(function (qx, i) {
+    var cls = 'cdot';
+    if (answers[qx.id] !== undefined) cls += ' cdot-done';
+    if (i === currentQ) cls += ' cdot-current';
+    return '<span class="' + cls + '"></span>';
+  }).join('');
+}
+
+
+/* ================================================================
+   SUBMIT + RESULTS
+================================================================ */
+async function submitAndShowResults() {
+  /* 1. every question must be answered (the sidebar lets people jump ahead) */
+  var missing = PMDT.questionsFor(activeFns).filter(function (q) { return answers[q.id] === undefined; });
+  if (missing.length) {
+    /* jump to the first unanswered question */
+    var first = missing[0];
+    currentSection = activeFns.indexOf(first.fn);
+    currentQ = getQs(first.fn).findIndex(function (q) { return q.id === first.id; });
+    renderQuestion();
+    setTimeout(function () {
+      showWarning(missing.length + ' question(s) still need an answer. Taking you to the first one.');
+    }, 200);
+    return;
+  }
+
+  /* 2. save to the database */
+  var btn = document.getElementById('btn-next-q');
+  var st  = document.getElementById('submit-status');
+  submitting = true;
+  btn.disabled = true;
+  st.className = 'submit-status saving';
+  st.textContent = 'Saving your responses…';
+  try {
+    await submitToSupabase();
+    submittedAt = new Date();
+  } catch (e) {
+    submitting = false;
+    btn.disabled = false;
+    st.className = 'submit-status error';
+    if (e.code === 'PMDT_CLOSED') {
+      st.textContent = 'Your responses could not be saved because this survey has just been closed by the administrator.';
+    } else {
+      st.textContent = 'Your responses could not be saved (' + e.message + '). Please check your internet connection and click "Submit & View Results" again.';
+    }
+    return;
+  }
+
+  /* 3. show the report */
+  showResults();
+}
+
+/* Build the participant's one-page report */
+function buildReportHtml() {
+  var scores = PMDT.computeScores([answers], activeFns);
+  var when = submittedAt || new Date();
+  var details = [
+    ['Name', profile.name],
+    ['Position / Designation', profile.position],
+    ['Official Phone Number', profile.phone],
+    ['Official Email Address', profile.email],
+    ['Survey', instanceData ? instanceData.name : ''],
+    ['Submitted on', when.toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })]
+  ];
+  /* privacy notice + consent record go on the annexure page */
+  var privacy = '<div class="rpt-section-title" style="margin-top:6px;">Data protection notice</div>' +
+    '<div class="rpt-privacy">' + buildPrivacyNotice() +
+    (consentRecord.at ? '<p><strong>Consent given on ' +
+      PMDT.esc(new Date(consentRecord.at).toLocaleString('en-GB')) + ' (notice ' + PMDT.esc(PRIVACY.noticeVersion) + ').</strong></p>' : '') +
+    '</div>';
+
+  return PMDT.reportHTML({
+    title:      'Individual Self-Assessment Report',
+    subtitle:   'Preliminary report',
+    details:    details,
+    disclaimer: INDIVIDUAL_DISCLAIMER,
+    functions:  activeFns,
+    scores:     scores,
+    extraAnnex: privacy
+  });
+}
+
+function showResults() {
+  document.getElementById('report-area').innerHTML = buildReportHtml();
+  showScreen('screen-results');
+  window.scrollTo(0, 0);
+}
+
+/* DOWNLOAD PDF: file name like "Shubnit_DEPUTY_9876543210.pdf" (same pattern as before) */
+function downloadPDF() {
+  var name = (profile.name ? profile.name.split(' ')[0] : 'Assessment').replace(/[^a-zA-Z0-9]/g, '') || 'Assessment';
+  var pos  = profile.position ? profile.position.replace(/[^a-zA-Z]/g, '').substring(0, 6).toUpperCase() : 'XX';
+  var file = name + '_' + (pos || 'XX') + '_' + (profile.phone || '0000') + '.pdf';
+  PMDT.downloadPdf(buildReportHtml(), file, document.getElementById('btn-pdf'));
+}
+
+
+/* ON LOAD */
+window.addEventListener('load', loadInstance);
+</script>
+</body>
+</html>
